@@ -470,11 +470,12 @@ impl Renamer {
     }
 
     /// The call's conditions, and the run's under it; `None` when the call's words make
-    /// one false.
+    /// one false. What the call's conditions decide of the run's is folded, as a path's
+    /// own branches are.
     fn conds(&mut self, m: &mut Machine, cond: &[T]) -> Option<Vec<T>> {
         let mut out = self.cond.clone();
-        for &c in cond {
-            let c = self.t(m, c);
+        let renamed: Vec<T> = cond.iter().map(|&c| self.t(m, c)).collect();
+        for c in m.a.settle(renamed, &self.cond) {
             match m.a.cbool(c) {
                 Some(true) => {}
                 Some(false) => return None,

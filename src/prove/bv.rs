@@ -130,6 +130,12 @@ pub(crate) struct Arena {
     /// Bounds every path of a run keeps on some words, such as the calldata's size, from
     /// the assumptions it starts with: the least and the most each can be.
     ranges: HashMap<T, (u64, u64)>,
+    /// Bounds a path's conditions put on some words, while `settle` rebuilds under them:
+    /// the least and the most each can be, `u128::MAX` for no most.
+    assumed: HashMap<T, (u128, u128)>,
+    /// Facts `x + d <= y` a path's conditions give between words without wrapping, by
+    /// `(x, y)`: the most such `d`, while `settle` rebuilds under them.
+    related: HashMap<(T, T), i128>,
     /// How many reads through copies a read is inside, which `select` splits so far only.
     through: u32,
 }
@@ -197,6 +203,8 @@ impl Arena {
             through: 0,
             symbols: HashMap::new(),
             ranges: HashMap::new(),
+            assumed: HashMap::new(),
+            related: HashMap::new(),
         }
     }
 
@@ -211,11 +219,21 @@ impl Arena {
         self.ranges.insert(t, (lo, hi));
     }
 
-    /// The least and the most a word can be, when its shape and the run's bounds tell.
+    /// The least and the most a word can be, when its shape and the run's bounds tell: a
+    /// most of `u128::MAX` is no most at all.
     fn span(&self, t: T) -> Option<(u128, u128)> {
         if self.width(t) != 256 {
             return None;
         }
+        let own = self.shape_span(t);
+        match (own, self.assumed.get(&t)) {
+            (own, None) => own,
+            (None, Some(&a)) => Some(a),
+            (Some((lo, hi)), Some(&(alo, ahi))) => Some((lo.max(alo), hi.min(ahi))),
+        }
+    }
+
+    fn shape_span(&self, t: T) -> Option<(u128, u128)> {
         if let Some(&(lo, hi)) = self.ranges.get(&t) {
             return Some((u128::from(lo), u128::from(hi)));
         }
@@ -223,12 +241,155 @@ impl Arena {
             Node::Const(_, v) => small(*v).map(|v| (u128::from(v), u128::from(v))),
             Node::Bin(Op::Add, x, c) => {
                 let c = u128::from(small(self.cval(*c)?)?);
-                let (lo, hi) = self.span(*x)?;
+                let (lo, hi) = self.span(*x).filter(|s| s.1 < u128::MAX)?;
                 Some((lo + c, hi + c))
             }
             Node::ZExt(n, x) if 256 - n <= 64 => Some((0, (1u128 << (256 - n)) - 1)),
             _ => None,
         }
+    }
+
+    /// The bounds `conds` put on words by comparing them with constants.
+    fn bounds(&self, conds: &[T]) -> HashMap<T, (u128, u128)> {
+        let mut out: HashMap<T, (u128, u128)> = HashMap::new();
+        let mut put = |t: T, lo: u128, hi: u128| {
+            let b = out.entry(t).or_insert((0, u128::MAX));
+            *b = (b.0.max(lo), b.1.min(hi));
+        };
+        for &c in conds {
+            let (holds, inner) = match *self.node(c) {
+                Node::Not(x) => (false, x),
+                _ => (true, c),
+            };
+            let (op, x, y) = match *self.node(inner) {
+                Node::Bin(op @ (Op::Ult | Op::Eq), x, y) if self.width(x) == 256 => (op, x, y),
+                _ => continue,
+            };
+            let k = |t: T| {
+                let v = self.cval(t).filter(|v| v.bits() < 128)?;
+                Some(u128::from_be_bytes(v.to_be_bytes()[16..].try_into().ok()?))
+            };
+            match (op, holds, k(x), k(y)) {
+                (_, _, Some(_), Some(_)) => {}
+                (Op::Eq, true, Some(v), None) => put(y, v, v),
+                (Op::Eq, true, None, Some(v)) => put(x, v, v),
+                (Op::Ult, true, None, Some(v)) if v > 0 => put(x, 0, v - 1),
+                (Op::Ult, true, Some(v), None) => put(y, v + 1, u128::MAX),
+                (Op::Ult, false, None, Some(v)) => put(x, v, u128::MAX),
+                (Op::Ult, false, Some(v), None) => put(y, 0, v),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// `conds` settled under themselves, as one question: each comparison that gives a bound
+    /// stays as it is, and a condition the others make true goes. Every condition of the
+    /// result holds wherever all of `conds` do, so when the result cannot hold, neither can
+    /// they.
+    pub(crate) fn settle_all(&mut self, conds: &[T]) -> Vec<T> {
+        let settled = self.settle(conds.to_vec(), conds);
+        let mut out = Vec::with_capacity(conds.len());
+        for (&c, s) in conds.iter().zip(settled) {
+            let inner = match *self.node(c) {
+                Node::Not(x) => x,
+                _ => c,
+            };
+            if self.cbool(s) != Some(true) {
+                out.push(s);
+            } else if matches!(self.node(inner), Node::Bin(Op::Ult | Op::Eq, ..)) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Whether a word is small enough that adding a constant offset to it cannot wrap.
+    fn bounded(&self, x: T) -> bool {
+        self.span(x).is_some_and(|s| s.1 < u128::MAX)
+    }
+
+    /// A word as a base that cannot wrap and a small offset from it.
+    fn based(&self, t: T) -> Option<(T, i128)> {
+        let (Some(x), c) = self.base_offset(t) else {
+            return None;
+        };
+        let c = small(c)?;
+        self.bounded(x).then_some((x, i128::from(c)))
+    }
+
+    /// The facts `x + d <= y` that `conds` give by comparing words with offsets from
+    /// different bases, as an array's end checked against the calldata's size.
+    fn relations(&self, conds: &[T]) -> HashMap<(T, T), i128> {
+        let mut out: HashMap<(T, T), i128> = HashMap::new();
+        for &c in conds {
+            let (holds, inner) = match *self.node(c) {
+                Node::Not(x) => (false, x),
+                _ => (true, c),
+            };
+            let Node::Bin(Op::Ult, a, b) = *self.node(inner) else {
+                continue;
+            };
+            if self.width(a) != 256 {
+                continue;
+            }
+            // `a < b` is `a + 1 <= b`; `not (a < b)` is `b <= a`.
+            let (lo, hi, e) = if holds { (a, b, 1) } else { (b, a, 0) };
+            let (Some((x, cx)), Some((y, cy))) = (self.based(lo), self.based(hi)) else {
+                continue;
+            };
+            if x != y {
+                let d = out.entry((x, y)).or_insert(i128::MIN);
+                *d = (*d).max(cx + e - cy);
+            }
+        }
+        out
+    }
+
+    /// Whether `a < b`, by the facts in `related`.
+    fn related_ult(&self, a: T, b: T) -> Option<bool> {
+        let ((x, cx), (y, cy)) = (self.based(a)?, self.based(b)?);
+        if self.related.get(&(x, y)).is_some_and(|&d| cx - cy < d) {
+            return Some(true);
+        }
+        if self.related.get(&(y, x)).is_some_and(|&d| cy - cx <= d) {
+            return Some(false);
+        }
+        None
+    }
+
+    /// `ts` rebuilt with each comparison that the bounds and relations `conds` give decide
+    /// replaced by its truth: the same values wherever `conds` hold. Memory and storage stay
+    /// as they are, but a read of them reads again past the writes the bounds put elsewhere.
+    pub(crate) fn settle(&mut self, ts: Vec<T>, conds: &[T]) -> Vec<T> {
+        self.assumed = self.bounds(conds);
+        self.related = self.relations(conds);
+        let mut syms: HashSet<u32> = HashSet::new();
+        let keys: Vec<T> = (self.assumed.keys().copied())
+            .chain(self.related.keys().flat_map(|&(x, y)| [x, y]))
+            .collect();
+        for t in keys {
+            syms.extend(self.symbols(t).iter().copied());
+        }
+        let mut done = HashMap::new();
+        let mut keep = |a: &mut Arena, t: T| {
+            let unmoved = |a: &mut Arena, u: T| !a.symbols(u).iter().any(|s| syms.contains(s));
+            let keep = matches!(a.sort(t), Sort::Bytes | Sort::Words)
+                || a.has_forall(t)
+                || a.has_bound(t)
+                || unmoved(a, t);
+            keep.then_some(t)
+        };
+        let out = if syms.is_empty() {
+            ts
+        } else {
+            ts.into_iter()
+                .map(|t| self.rebuild(t, &mut keep, &mut done))
+                .collect()
+        };
+        self.assumed.clear();
+        self.related.clear();
+        out
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -1446,11 +1607,17 @@ impl Arena {
                 return self.bool(false);
             }
         }
+        if !self.related.is_empty() {
+            if let Some(r) = self.related_ult(a, b) {
+                return self.bool(r);
+            }
+        }
         // `x + c1 < x + c2`, where neither wraps.
         let (xa, ca) = self.base_offset(a);
         let (xb, cb) = self.base_offset(b);
         if let (Some(x), true) = (xa, xa == xb) {
-            if let (Some(ca), Some(cb), Some(_)) = (small(ca), small(cb), self.span(x)) {
+            let bounded = self.span(x).is_some_and(|s| s.1 < u128::MAX);
+            if let (Some(ca), Some(cb), true) = (small(ca), small(cb), bounded) {
                 return self.bool(ca < cb);
             }
         }
@@ -2223,6 +2390,43 @@ mod tests {
         let shifted = a.lshr(x, s);
         assert_eq!(a.width(shifted), 256);
         assert!(matches!(a.node(shifted), Node::ZExt(224, _)));
+    }
+
+    #[test]
+    fn path_bounds_settle_comparisons() {
+        let mut a = Arena::new();
+        let cds = a.var("calldatasize", Sort::Bv(256));
+        a.keep_within(cds, 4, (1 << 32) - 1);
+        let off = a.var("offset", Sort::Bv(256));
+        let size = a.var("returnsize", Sort::Bv(256));
+        let num = |a: &mut Arena, v: u64| a.num(256, v);
+        let (k23, k24, k32) = (num(&mut a, 0x23), num(&mut a, 0x24), num(&mut a, 32));
+        let top = a.word(Word::from_u64(1).shl(64));
+        let end = a.add(off, k24);
+        let short = a.ult(cds, end);
+        let small_size = a.ult(size, k32);
+        let small_off = a.ult(off, top);
+        let conds = [a.not(short), a.not(small_size), small_off];
+        let last = a.add(off, k23);
+        let inside = a.ult(last, cds);
+        let past = a.ult(cds, last);
+        let k31 = num(&mut a, 31);
+        let returned = a.ult(k31, size);
+        let open = a.ult(k32, size);
+        let got = a.settle(vec![inside, past, returned, open], &conds);
+        let (t, f) = (a.bool(true), a.bool(false));
+        assert_eq!(got, vec![t, f, t, open]);
+        // Without the offset's bound, `offset + 0x24` may wrap: nothing follows.
+        let got = a.settle(vec![inside], &conds[..2]);
+        assert_eq!(got, vec![inside]);
+        // A write at `offset + 0x24` is past a read at 0x23, once the offset cannot wrap.
+        let mem = a.var("mem", Sort::Bytes);
+        let v = a.num(8, 7);
+        let stored = a.store(mem, end, v);
+        let read = a.select(stored, k23);
+        let under = a.select(mem, k23);
+        assert_ne!(read, under);
+        assert_eq!(a.settle(vec![read], &conds), vec![under]);
     }
 
     #[test]

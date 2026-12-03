@@ -997,6 +997,7 @@ impl Machine {
 
     /// `check`, or with `quick`, a brief try that gives up sooner.
     pub(crate) fn check_with(&mut self, conds: &[T], watch: &[T], quick: bool) -> Reply {
+        let conds = &self.a.settle_all(conds);
         if conds.iter().any(|c| self.a.cbool(*c) == Some(false)) {
             return Reply::Unsat;
         }
@@ -1056,7 +1057,11 @@ impl Machine {
                 }
             }
         }
-        out
+        // In the shape the conditions' own reads of those words have.
+        let out = self.a.settle(out, conds);
+        out.into_iter()
+            .filter(|w| self.a.cbool(*w) != Some(true))
+            .collect()
     }
 
     /// The bytes of arrays `conds` read, by array and base: the offsets of each run of
@@ -1855,6 +1860,7 @@ impl Machine {
                             let i = self.a.add(off, kk);
                             bytes.push(self.byte_in(&p.frame, i));
                         }
+                        let bytes = self.settled(p, bytes);
                         self.a.concat(&bytes)
                     }
                 };
@@ -2009,18 +2015,19 @@ impl Machine {
             0x57 => {
                 let (dest, c) = (pop!(), pop!());
                 let c = self.truth(c);
+                let c = self.settled(p, vec![c])[0];
                 match self.decide(p, c) {
                     Decided::Yes => {
                         // What the path implies, kept as a hint for later questions.
                         if self.a.cbool(c).is_none() {
-                            p.cond.push(c);
+                            self.assume(p, c);
                         }
                         return self.jump(p, dest);
                     }
                     Decided::No => {
                         if self.a.cbool(c).is_none() {
                             let not = self.a.not(c);
-                            p.cond.push(not);
+                            self.assume(p, not);
                         }
                     }
                     Decided::Both => {
@@ -2028,10 +2035,10 @@ impl Machine {
                             p.uncounted.push(head);
                         }
                         let mut taken = p.clone();
-                        taken.cond.push(c);
+                        self.assume(&mut taken, c);
                         taken.forks += 1;
                         let not = self.a.not(c);
-                        p.cond.push(not);
+                        self.assume(p, not);
                         p.forks += 1;
                         match self.jump(&mut taken, dest) {
                             Step::Next => return Step::Fork(Box::new(taken)),
@@ -2603,7 +2610,7 @@ impl Machine {
                 }
             }
             Machine::grow(p, o + n);
-            return Ok(out);
+            return Ok(self.settled(p, out));
         }
         if self.a.cval(off).is_none() {
             p.msize = None;
@@ -2618,7 +2625,29 @@ impl Machine {
             let i = self.a.add(off, kk);
             out.push(self.a.select(arr, i));
         }
-        Ok(out)
+        Ok(self.settled(p, out))
+    }
+
+    /// `ts` with the comparisons the path's bounds on its words decide folded away, as a
+    /// call's return data read past a check of its size: the same values on the path.
+    fn settled(&mut self, p: &Path, ts: Vec<T>) -> Vec<T> {
+        self.a.settle(ts, &p.cond)
+    }
+
+    /// Adds `c` to the path's conditions. A comparison may bound words the others read:
+    /// then they are settled again, so the path's conditions and the terms built from here
+    /// on agree in shape, as the solver needs them to.
+    fn assume(&mut self, p: &mut Path, c: T) {
+        p.cond.push(c);
+        let inner = match *self.a.node(c) {
+            Node::Not(x) => x,
+            _ => c,
+        };
+        if let Node::Bin(Op::Ult | Op::Eq, x, _) = *self.a.node(inner) {
+            if self.a.width(x) == 256 {
+                p.cond = self.a.settle_all(&p.cond);
+            }
+        }
     }
 
     /// The memory `arr` was before the writes on top of it that miss the `n` bytes at
