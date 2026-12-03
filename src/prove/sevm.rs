@@ -1392,7 +1392,6 @@ impl Machine {
     /// cannot. Without a solver, everything is possible.
     fn sat(&mut self, conds: &[T]) -> Option<bool> {
         self.session.as_ref()?;
-        let conds = &self.a.with_pairs(conds);
         // Without its quantified facts a path only gains ways to go, and the solver answers
         // far sooner.
         let conds: Vec<T> = conds

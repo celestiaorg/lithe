@@ -116,8 +116,10 @@ pub(crate) struct Arena {
     pub fixed: HashSet<Word>,
     /// The hashes of unknown bytes, outside quantifiers, in the order they were built.
     pub apps: Vec<T>,
-    /// What the keccak assumptions say of each two hashes of unknown bytes: a question gets
-    /// the facts about the hashes it has, rather than every question all of them.
+    /// What the keccak assumptions say of each two hashes of unknown bytes, which grow with
+    /// the square of the hashes: not facts every question carries. A claim gets those about
+    /// the hashes it has; a branch goes without, as a weaker question whose `unsat` still
+    /// holds of the whole.
     pairs: Vec<(T, T, T)>,
     /// The lengths hashed inside a quantifier.
     pub quantified_lens: BTreeSet<u32>,
