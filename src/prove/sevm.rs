@@ -1100,7 +1100,12 @@ impl Machine {
                         if won {
                             s.stopper().stop();
                         }
-                        won |= matches!(s.run(&q), Reply::Unsat);
+                        // Only a session whose scopes are as its questions left them, before
+                        // and after, proves anything: an earlier question of the chain may
+                        // have left its assumptions in force.
+                        let sound = s.sound();
+                        let unsat = matches!(s.run(&q), Reply::Unsat);
+                        won |= unsat && sound && s.sound();
                     }
                     if won {
                         Reply::Unsat
