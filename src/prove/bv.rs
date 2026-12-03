@@ -116,6 +116,9 @@ pub(crate) struct Arena {
     pub fixed: HashSet<Word>,
     /// The hashes of unknown bytes, outside quantifiers, in the order they were built.
     pub apps: Vec<T>,
+    /// What the keccak assumptions say of each two hashes of unknown bytes: a question gets
+    /// the facts about the hashes it has, rather than every question all of them.
+    pairs: Vec<(T, T, T)>,
     /// The lengths hashed inside a quantifier.
     pub quantified_lens: BTreeSet<u32>,
     /// Facts that hold of every value: what the keccak assumptions say about the hashes.
@@ -127,6 +130,8 @@ pub(crate) struct Arena {
     pub frames: HashMap<T, (T, Written)>,
     /// Each term's free symbols, once asked for: see `symbols`.
     symbols: HashMap<T, std::rc::Rc<Vec<u32>>>,
+    /// Each term's hashes of unknown bytes, once asked for.
+    hashes: HashMap<T, std::rc::Rc<Vec<T>>>,
     /// Bounds every path of a run keeps on some words, such as the calldata's size, from
     /// the assumptions it starts with: the least and the most each can be.
     ranges: HashMap<T, (u64, u64)>,
@@ -202,6 +207,8 @@ impl Arena {
             frames: HashMap::new(),
             through: 0,
             symbols: HashMap::new(),
+            hashes: HashMap::new(),
+            pairs: Vec::new(),
             ranges: HashMap::new(),
             assumed: HashMap::new(),
             related: HashMap::new(),
@@ -273,6 +280,8 @@ impl Arena {
                 (_, _, Some(_), Some(_)) => {}
                 (Op::Eq, true, Some(v), None) => put(y, v, v),
                 (Op::Eq, true, None, Some(v)) => put(x, v, v),
+                (Op::Eq, false, Some(0), None) => put(y, 1, u128::MAX),
+                (Op::Eq, false, None, Some(0)) => put(x, 1, u128::MAX),
                 (Op::Ult, true, None, Some(v)) if v > 0 => put(x, 0, v - 1),
                 (Op::Ult, true, Some(v), None) => put(y, v + 1, u128::MAX),
                 (Op::Ult, false, None, Some(v)) => put(x, v, u128::MAX),
@@ -302,6 +311,12 @@ impl Arena {
             }
         }
         out
+    }
+
+    /// Narrows the bounds `settle` assumes of `t`.
+    fn assume(&mut self, t: T, lo: u128, hi: u128) {
+        let b = self.assumed.entry(t).or_insert((0, u128::MAX));
+        *b = (b.0.max(lo), b.1.min(hi));
     }
 
     /// Whether a word is small enough that adding a constant offset to it cannot wrap.
@@ -363,7 +378,32 @@ impl Arena {
     /// as they are, but a read of them reads again past the writes the bounds put elsewhere.
     pub(crate) fn settle(&mut self, ts: Vec<T>, conds: &[T]) -> Vec<T> {
         self.assumed = self.bounds(conds);
+        // A list's length bounds its length in bytes.
+        let lengths: Vec<(T, (u128, u128))> = (self.assumed.iter())
+            .filter(|(_, b)| b.1 < 1 << 100)
+            .map(|(&t, &b)| (t, b))
+            .collect();
+        for (t, (lo, hi)) in lengths {
+            let five = self.num(256, 5);
+            let bytes = self.shl(t, five);
+            self.assume(bytes, lo << 5, hi << 5);
+        }
         self.related = self.relations(conds);
+        // What `x + d <= y` says of each side's bounds.
+        let related: Vec<((T, T), i128)> = self.related.iter().map(|(&k, &d)| (k, d)).collect();
+        for ((x, y), d) in related {
+            let (Some(xs), Some(ys)) = (self.span(x), self.span(y)) else {
+                continue;
+            };
+            let lo = i128::try_from(xs.0).ok().and_then(|l| l.checked_add(d));
+            if let Some(lo) = lo.and_then(|l| u128::try_from(l).ok()) {
+                self.assume(y, lo, u128::MAX);
+            }
+            let hi = i128::try_from(ys.1).ok().and_then(|h| h.checked_sub(d));
+            if let Some(hi) = hi.and_then(|h| u128::try_from(h).ok()) {
+                self.assume(x, 0, hi);
+            }
+        }
         let mut syms: HashSet<u32> = HashSet::new();
         let keys: Vec<T> = (self.assumed.keys().copied())
             .chain(self.related.keys().flat_map(|&(x, y)| [x, y]))
@@ -455,6 +495,47 @@ impl Arena {
         out.dedup();
         let out = std::rc::Rc::new(out);
         self.symbols.insert(t, out.clone());
+        out
+    }
+
+    /// The hashes of unknown bytes in `t`.
+    fn hashes(&mut self, t: T) -> std::rc::Rc<Vec<T>> {
+        if let Some(h) = self.hashes.get(&t) {
+            return h.clone();
+        }
+        let mut out: Vec<T> = match self.node(t) {
+            Node::Keccak(..) if self.cval(t).is_none() => vec![t],
+            _ => Vec::new(),
+        };
+        for k in self.kids(t) {
+            let inner = self.hashes(k);
+            out.extend(inner.iter().copied());
+        }
+        out.sort_unstable();
+        out.dedup();
+        let out = std::rc::Rc::new(out);
+        self.hashes.insert(t, out.clone());
+        out
+    }
+
+    /// `conds` with the keccak assumptions about each two hashes they have. Those about a
+    /// hash they lack say nothing of them: its value is free to keep its assumptions.
+    pub(crate) fn with_pairs(&mut self, conds: &[T]) -> Vec<T> {
+        let mut have = HashSet::new();
+        for &c in conds {
+            have.extend(self.hashes(c).iter().copied());
+        }
+        // Before the last condition, which those who ask take as the new one.
+        let Some((&last, rest)) = conds.split_last() else {
+            return Vec::new();
+        };
+        let mut out = rest.to_vec();
+        for &(t, other, fact) in &self.pairs {
+            if have.contains(&t) && have.contains(&other) {
+                out.push(fact);
+            }
+        }
+        out.push(last);
         out
     }
 
@@ -1872,13 +1953,13 @@ impl Arena {
                 continue;
             };
             let far = self.far(t, other);
-            if m == n {
+            let fact = if m == n {
                 let same = self.eq(x, y);
-                let fact = self.or(same, far);
-                self.facts.push(fact);
+                self.or(same, far)
             } else {
-                self.facts.push(far);
-            }
+                far
+            };
+            self.pairs.push((t, other, fact));
         }
         let origins: Vec<(Word, Vec<u8>)> =
             self.origins.iter().map(|(h, b)| (*h, b.clone())).collect();
@@ -2419,6 +2500,27 @@ mod tests {
         // Without the offset's bound, `offset + 0x24` may wrap: nothing follows.
         let got = a.settle(vec![inside], &conds[..2]);
         assert_eq!(got, vec![inside]);
+        // A list's length, read as bytes, bounds its length in bytes, and the calldata
+        // holding that many bytes past a fixed offset is longer than the offset.
+        let cd = a.var("calldata", Sort::Bytes);
+        let bytes: Vec<T> = (0..32)
+            .map(|k| {
+                let i = num(&mut a, 0xa4 + k);
+                a.select(cd, i)
+            })
+            .collect();
+        let len = a.concat(&bytes);
+        let five = num(&mut a, 5);
+        let len_bytes = a.shl(len, five);
+        let one = num(&mut a, 1);
+        let kc4 = num(&mut a, 0xc4);
+        let list_end = a.add(len_bytes, kc4);
+        let cut = a.ult(cds, list_end);
+        let list = [a.ult(len, top), a.ult(one, len), a.not(cut)];
+        let second = a.ult(k32, len_bytes);
+        let k103 = num(&mut a, 0x103);
+        let read = a.ult(k103, cds);
+        assert_eq!(a.settle(vec![second, read], &list), vec![t, t]);
         // A write at `offset + 0x24` is past a read at 0x23, once the offset cannot wrap.
         let mem = a.var("mem", Sort::Bytes);
         let v = a.num(8, 7);

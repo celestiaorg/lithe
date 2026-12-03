@@ -997,7 +997,7 @@ impl Machine {
 
     /// `check`, or with `quick`, a brief try that gives up sooner.
     pub(crate) fn check_with(&mut self, conds: &[T], watch: &[T], quick: bool) -> Reply {
-        let conds = &self.a.settle_all(conds);
+        let conds = &self.question(conds);
         if conds.iter().any(|c| self.a.cbool(*c) == Some(false)) {
             return Reply::Unsat;
         }
@@ -1392,6 +1392,7 @@ impl Machine {
     /// cannot. Without a solver, everything is possible.
     fn sat(&mut self, conds: &[T]) -> Option<bool> {
         self.session.as_ref()?;
+        let conds = &self.a.with_pairs(conds);
         // Without its quantified facts a path only gains ways to go, and the solver answers
         // far sooner.
         let conds: Vec<T> = conds
@@ -2626,6 +2627,13 @@ impl Machine {
             out.push(self.a.select(arr, i));
         }
         Ok(self.settled(p, out))
+    }
+
+    /// A claim's question: `conds` settled under themselves, with the keccak assumptions
+    /// about the hashes they have.
+    fn question(&mut self, conds: &[T]) -> Vec<T> {
+        let settled = self.a.settle_all(conds);
+        self.a.with_pairs(&settled)
     }
 
     /// `ts` with the comparisons the path's bounds on its words decide folded away, as a
