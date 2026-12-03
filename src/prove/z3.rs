@@ -6,7 +6,7 @@
 //! process of its own also stops when told to, and can be ended when it does not.
 //!
 //! An interrupt (`SIGINT`) during a `check-sat` cancels the search, which answers `unknown`;
-//! one between commands ends the process, as Z3's own executable does.
+//! one between commands is ignored, so one that comes as the search ends costs nothing.
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -94,6 +94,7 @@ pub fn serve_if_child() {
 fn serve(seconds: Option<u64>) {
     use std::io::{Read, Write};
     nice();
+    ignore_interrupts();
     if let Some(seconds) = seconds {
         std::thread::spawn(move || {
             let time = std::time::Duration::from_secs(seconds);
@@ -212,6 +213,22 @@ fn nice() {
 
 #[cfg(all(not(unix), not(target_arch = "wasm32")))]
 fn nice() {}
+
+/// Ignores `SIGINT` but where Z3 takes it, inside a search: its handler there puts back the
+/// one it found.
+#[cfg(unix)]
+fn ignore_interrupts() {
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    // SAFETY: `signal` takes plain integers; 2 is SIGINT and 1 is SIG_IGN on every Unix.
+    unsafe {
+        signal(2, 1);
+    }
+}
+
+#[cfg(all(not(unix), not(target_arch = "wasm32")))]
+fn ignore_interrupts() {}
 
 /// A Z3 context, which reads SMT-LIB2 commands.
 #[cfg(not(target_arch = "wasm32"))]
