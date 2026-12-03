@@ -351,7 +351,9 @@ impl Arena {
                 continue;
             };
             let v = if upper { hi } else { lo };
-            if let (true, Ok(v)) = (hi < u128::MAX, i128::try_from(v)) {
+            // Far enough under what an `i128` holds that sums and differences of offsets
+            // cannot overflow.
+            if let (true, Ok(v)) = (hi < 1 << 120, i128::try_from(v)) {
                 out.push((b, k + i128::from(c) + v));
             }
         }
