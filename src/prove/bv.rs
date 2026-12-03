@@ -333,6 +333,29 @@ impl Arena {
         self.bounded(x).then_some((x, i128::from(c)))
     }
 
+    /// `t` as a base plus at least, or with `upper` at most, an offset, without wrapping:
+    /// its own base and constant, and for a sum of two words, either one's base and
+    /// constant plus the least, or the most, the other can be.
+    fn forms(&self, t: T, upper: bool) -> Vec<(T, i128)> {
+        let mut out: Vec<(T, i128)> = self.based(t).into_iter().collect();
+        let (Some(sum), c) = self.base_offset(t) else {
+            return out;
+        };
+        let (&Node::Bin(Op::Add, x, y), Some(c)) = (self.node(sum), small(c)) else {
+            return out;
+        };
+        for (p, q) in [(x, y), (y, x)] {
+            let (Some((b, k)), Some((lo, hi))) = (self.based(p), self.span(q)) else {
+                continue;
+            };
+            let v = if upper { hi } else { lo };
+            if let (true, Ok(v)) = (hi < u128::MAX, i128::try_from(v)) {
+                out.push((b, k + i128::from(c) + v));
+            }
+        }
+        out
+    }
+
     /// The facts `x + d <= y` that `conds` give by comparing words with offsets from
     /// different bases, as an array's end checked against the calldata's size.
     fn relations(&self, conds: &[T]) -> HashMap<(T, T), i128> {
@@ -350,12 +373,13 @@ impl Arena {
             }
             // `a < b` is `a + 1 <= b`; `not (a < b)` is `b <= a`.
             let (lo, hi, e) = if holds { (a, b, 1) } else { (b, a, 0) };
-            let (Some((x, cx)), Some((y, cy))) = (self.based(lo), self.based(hi)) else {
-                continue;
-            };
-            if x != y {
-                let d = out.entry((x, y)).or_insert(i128::MIN);
-                *d = (*d).max(cx + e - cy);
+            for (x, cx) in self.forms(lo, false) {
+                for (y, cy) in self.forms(hi, true) {
+                    if x != y {
+                        let d = out.entry((x, y)).or_insert(i128::MIN);
+                        *d = (*d).max(cx + e - cy);
+                    }
+                }
             }
         }
         out
@@ -363,11 +387,18 @@ impl Arena {
 
     /// Whether `a < b`, by the facts in `related`.
     fn related_ult(&self, a: T, b: T) -> Option<bool> {
-        let ((x, cx), (y, cy)) = (self.based(a)?, self.based(b)?);
-        if self.related.get(&(x, y)).is_some_and(|&d| cx - cy < d) {
+        let holds = |this: &Arena, lo: T, hi: T, e: i128| {
+            this.forms(lo, true).iter().any(|&(x, cx)| {
+                this.forms(hi, false)
+                    .iter()
+                    .any(|&(y, cy)| this.related.get(&(x, y)).is_some_and(|&d| cx + e - cy <= d))
+            })
+        };
+        // `a + 1 <= b`, or `b <= a`.
+        if holds(self, a, b, 1) {
             return Some(true);
         }
-        if self.related.get(&(y, x)).is_some_and(|&d| cy - cx <= d) {
+        if holds(self, b, a, 0) {
             return Some(false);
         }
         None
@@ -2521,6 +2552,17 @@ mod tests {
         let k103 = num(&mut a, 0x103);
         let read = a.ult(k103, cds);
         assert_eq!(a.settle(vec![second, read], &list), vec![t, t]);
+        // The second word of a list of at least two, past its length word at `offset + 4`.
+        let k4 = num(&mut a, 4);
+        let head = a.add(off, k4);
+        let body = a.add(head, len_bytes);
+        let tail = a.add(body, k32);
+        let cut = a.ult(cds, tail);
+        let two = [small_off, a.ult(len, top), a.ult(one, len), a.not(cut)];
+        let k63 = num(&mut a, 0x63);
+        let last_byte = a.add(off, k63);
+        let inside = a.ult(last_byte, cds);
+        assert_eq!(a.settle(vec![inside], &two), vec![t]);
         // A write at `offset + 0x24` is past a read at 0x23, once the offset cannot wrap.
         let mem = a.var("mem", Sort::Bytes);
         let v = a.num(8, 7);
