@@ -393,6 +393,10 @@ pub(crate) struct Machine {
     /// asked at once.
     twin: Option<Session>,
     twin_ints: Option<Ints>,
+    /// A branch question ran out of its time in this run, and the longest, in seconds, a
+    /// solver took to prove a side of a branch cannot happen: see `race_sides`.
+    timed_out: bool,
+    slowest_unsat: f64,
     /// How many questions of whether a path can go on each session answered: the one
     /// without the facts, the integers, and the main one.
     pub asked: [usize; 3],
@@ -471,6 +475,14 @@ fn int_reply(answer: &str, exact: bool) -> Reply {
     }
 }
 
+/// Milliseconds a branch question gets as integers.
+const INT_BRIEF: u64 = 300;
+
+/// Milliseconds a branch question gets at least, once the run's have begun to run out of
+/// time, and how many times the longest proof that a side cannot happen it gets.
+const LEAST_BRIEF: u64 = 100;
+const UNSAT_HEADROOM: f64 = 4.0;
+
 fn word(v: u64) -> Word {
     Word::from_u64(v)
 }
@@ -509,6 +521,8 @@ impl Machine {
             ints: None,
             twin: None,
             twin_ints: None,
+            timed_out: false,
+            slowest_unsat: 0.0,
             asked: [0; 3],
             spent: [0.0; 4],
             fact_symbols: HashSet::new(),
@@ -1507,8 +1521,21 @@ impl Machine {
 
     /// `sat` of each of `sides`, past `sat_apart`, at once: each as integers and as
     /// bitvectors, the first of a side's answers stopping the other.
+    ///
+    /// Only a proof that a side cannot happen changes where a path goes, and those come
+    /// quickly; a question that runs out of time is most often one whose side can happen, and
+    /// then so are the questions after it, which the same conditions make as slow. So once
+    /// one has run out, a question gets a few times the longest such a proof has taken in
+    /// this run, on this machine, and no less than `LEAST_BRIEF`.
     fn race_sides(&mut self, sides: &[Vec<T>]) -> Vec<Option<bool>> {
         let t = std::time::Instant::now();
+        let full = self.session.as_ref().map_or(0, |s| s.brief);
+        let brief = if self.timed_out {
+            let calibrated = (self.slowest_unsat * 1000.0 * UNSAT_HEADROOM) as u64;
+            calibrated.max(LEAST_BRIEF).min(full)
+        } else {
+            full
+        };
         let ints: Vec<_> = (0..sides.len())
             .map(|k| self.int_question(&sides[k], k == 1))
             .collect();
@@ -1518,7 +1545,12 @@ impl Machine {
         let mut sessions = vec![main];
         sessions.extend(self.twin.as_mut().filter(|_| sides.len() > 1));
         let mut stoppers = Vec::new();
-        let mut asks: Vec<(usize, Box<dyn FnOnce() -> Reply + Send + '_>)> = Vec::new();
+        let mut asks: Vec<(usize, Box<dyn FnOnce() -> (Reply, f64) + Send + '_>)> = Vec::new();
+        let timed = |ask: Box<dyn FnOnce() -> Reply + Send + '_>| {
+            let began = std::time::Instant::now();
+            let reply = ask();
+            (reply, began.elapsed().as_secs_f64())
+        };
         let mut at = Vec::new();
         let int_sessions = [&mut self.ints, &mut self.twin_ints];
         for (k, ((session, int), slot)) in
@@ -1529,32 +1561,52 @@ impl Machine {
             at.push((asks.len(), None));
             asks.push((
                 k,
-                Box::new(move || match q {
-                    Ok(q) => session.run(&q),
-                    Err(reply) => reply,
+                Box::new(move || {
+                    timed(Box::new(move || {
+                        session.brief = brief;
+                        let reply = match q {
+                            Ok(q) => session.run(&q),
+                            Err(reply) => reply,
+                        };
+                        session.brief = full;
+                        reply
+                    }))
                 }),
             ));
             if let (Some((top, asserts, exact)), Some(ints)) = (int, slot.as_mut()) {
                 stoppers.push((k, ints.session.stopper()));
                 at[k].1 = Some(asks.len());
                 let s = &mut ints.session;
+                let ms = brief.min(INT_BRIEF);
                 asks.push((
                     k,
-                    Box::new(move || int_reply(&s.ask_script(&top, &asserts, 300), exact)),
+                    Box::new(move || {
+                        timed(Box::new(move || {
+                            int_reply(&s.ask_script(&top, &asserts, ms), exact)
+                        }))
+                    }),
                 ));
             }
         }
-        let mut answers: Vec<Option<Reply>> = race(&stoppers, asks, |k, r| match r {
+        let answers = race(&stoppers, asks, |k, (r, _)| match r {
             Reply::Unknown(_) => Vec::new(),
             _ => vec![k],
-        })
-        .into_iter()
-        .map(Some)
-        .collect();
+        });
+        for (reply, took) in &answers {
+            if matches!(reply, Reply::Unsat) {
+                self.slowest_unsat = self.slowest_unsat.max(*took);
+            }
+        }
+        let mut answers: Vec<Option<(Reply, f64)>> = answers.into_iter().map(Some).collect();
         let mut out = Vec::new();
         for (k, (main, int)) in at.into_iter().enumerate() {
-            let int = int.and_then(|i| answers[i].take());
-            let main = answers[main].take().unwrap();
+            let int = int.and_then(|i| answers[i].take()).map(|(r, _)| r);
+            let (main, took) = answers[main].take().unwrap();
+            // No other answer stopped it: it ran for as long as it was given.
+            let ran_out = matches!(main, Reply::Unknown(_)) && took * 1000.0 >= 0.9 * brief as f64;
+            if ran_out && !matches!(int, Some(Reply::Unsat | Reply::Sat(_))) {
+                self.timed_out = true;
+            }
             let (tier, reply) = match int {
                 Some(r @ (Reply::Unsat | Reply::Sat(_))) => (1, r),
                 _ => {
