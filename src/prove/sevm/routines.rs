@@ -15,10 +15,10 @@
 //! summarized: it runs in place at each call.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::super::bv::Sort;
-use super::{Data, End, Hooks, Leaf, LoopClaim, Machine, Mem, Path, Step, Went, MAX_PATHS, T};
+use super::{Data, End, Hooks, Leaf, LoopClaim, Machine, Mem, Path, Step, Went, T};
 use crate::word::Word;
 
 /// What a call's state is, as far as a routine's summary tells states apart.
@@ -66,7 +66,7 @@ impl Machine {
         let shape = self.shape(p, d);
         if !self.routines.contains_key(&shape) {
             let began = std::time::Instant::now();
-            let r = self.run_routine(p, &shape, back, hooks).map(Rc::new);
+            let r = self.run_routine(p, &shape, back, hooks).map(Arc::new);
             if std::env::var_os("LITHE_PROVE_DEBUG").is_some() {
                 eprintln!(
                     "routine at byte {d}: {} in {:.1}s",
@@ -236,8 +236,7 @@ impl Machine {
         let mut work = vec![s.clone()];
         let (mut exits, mut low, mut seen, mut lost) = (Vec::new(), height, BTreeSet::new(), false);
         while let Some(mut q) = work.pop() {
-            self.paths += 1;
-            if self.paths > MAX_PATHS {
+            if self.past_cap() {
                 lost = true;
                 break;
             }

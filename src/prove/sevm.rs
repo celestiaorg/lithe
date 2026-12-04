@@ -55,6 +55,7 @@ struct Call {
 }
 
 /// The bytes a run executes.
+#[derive(Clone)]
 pub(crate) struct Code {
     pub bytes: Vec<u8>,
     jumpdests: Vec<bool>,
@@ -89,6 +90,7 @@ impl Code {
 }
 
 /// What a run's world gives it: the same on every path.
+#[derive(Clone)]
 pub(crate) struct Env {
     pub caller: T,
     pub origin: T,
@@ -125,6 +127,7 @@ pub(crate) struct Env {
 }
 
 /// Code at an address the build fixes.
+#[derive(Clone)]
 pub(crate) struct Known {
     pub address: Word,
     pub code: Code,
@@ -240,6 +243,7 @@ enum Typed {
 }
 
 /// A stretch of a run between commits, from the state it starts in.
+#[derive(Clone)]
 pub(crate) struct Epoch {
     pub start: View,
     /// The run starts from empty storage, whose totals are known.
@@ -305,6 +309,10 @@ pub(crate) trait Hooks {
     ) -> Result<Vec<T>, String> {
         Ok(Vec::new())
     }
+
+    /// Between two paths of a run, with `work` the paths still to run: may take the first,
+    /// which the run would reach last, to run elsewhere on a fork of `m`.
+    fn split(&mut self, _m: &Machine, _work: &mut Vec<Path>) {}
 }
 
 #[derive(Clone)]
@@ -366,7 +374,8 @@ pub(crate) struct Machine {
     /// hold, or why the prover cannot tell.
     pub stores: Vec<(Vec<T>, Result<T, String>, Vec<String>)>,
     ufs: HashMap<&'static str, u32>,
-    paths: usize,
+    /// The paths the run and its forks have begun, against `MAX_PATHS`.
+    paths: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Paths a step split off, besides the one it returns.
     spawned: Vec<Path>,
     /// A calldata read at an unknown offset, where the run fixes the parameters' words.
@@ -376,9 +385,6 @@ pub(crate) struct Machine {
     /// What the loops' invariants claim, at each loop's start and after each iteration.
     pub loop_claims: Vec<LoopClaim>,
     summaries: Vec<loops::Summary>,
-    /// The notes of the loops whose invariants the run does not prove: a proof whose
-    /// path passes one is unknown.
-    pub unproved: Vec<String>,
     /// A session without the facts, for questions apart from them.
     side: Option<Session>,
     /// A session without the facts for the narrowest slices of claims, which may take
@@ -420,7 +426,7 @@ pub(crate) struct Machine {
     /// The stack places, by entry and the stack's height, where calls of a routine had
     /// different constants.
     widened: HashSet<(usize, usize, usize)>,
-    routines: HashMap<routines::Shape, Option<std::rc::Rc<routines::Routine>>>,
+    routines: HashMap<routines::Shape, Option<std::sync::Arc<routines::Routine>>>,
     /// What `apart` found of each question it asked.
     apart_known: HashMap<Vec<T>, bool>,
     /// The routines whose summaries are running, and the memory each writes.
@@ -508,13 +514,12 @@ impl Machine {
             typed: Vec::new(),
             stores: Vec::new(),
             ufs: HashMap::new(),
-            paths: 0,
+            paths: Default::default(),
             spawned: Vec::new(),
             aliased: false,
             hints: HashMap::new(),
             loop_claims: Vec::new(),
             summaries: Vec::new(),
-            unproved: Vec::new(),
             side: None,
             slices: None,
             moved: HashMap::new(),
@@ -538,6 +543,62 @@ impl Machine {
             active: Vec::new(),
             logs: Vec::new(),
         }
+    }
+
+    /// A copy of the run as it stands between paths, to run some of its paths elsewhere:
+    /// with what the paths so far found as context, without their leaves, commits, stores,
+    /// and loop claims, which the run itself answers for, and with sessions of its own.
+    pub(crate) fn fork(&self) -> Machine {
+        Machine {
+            a: self.a.clone(),
+            session: self.session.as_ref().and_then(|s| s.twin().ok()),
+            env: self.env.clone(),
+            tracked: self.tracked.clone(),
+            epochs: self.epochs.clone(),
+            leaves: Vec::new(),
+            commits: Vec::new(),
+            keys: self.keys.clone(),
+            key_facts: self.key_facts.clone(),
+            types: self.types.clone(),
+            typed: self.typed.clone(),
+            stores: Vec::new(),
+            ufs: self.ufs.clone(),
+            paths: self.paths.clone(),
+            spawned: Vec::new(),
+            aliased: false,
+            hints: self.hints.clone(),
+            loop_claims: Vec::new(),
+            summaries: self.summaries.clone(),
+            side: None,
+            slices: None,
+            moved: self.moved.clone(),
+            ints: None,
+            twin: None,
+            twin_ints: None,
+            timed_out: self.timed_out,
+            slowest_unsat: self.slowest_unsat,
+            asked: [0; 3],
+            spent: [0.0; 4],
+            fact_symbols: self.fact_symbols.clone(),
+            facts_seen: self.facts_seen,
+            ret: self.ret,
+            stops: self.stops.clone(),
+            watch: self.watch.clone(),
+            loop_routines: self.loop_routines.clone(),
+            found: self.found.clone(),
+            widened: self.widened.clone(),
+            routines: self.routines.clone(),
+            apart_known: self.apart_known.clone(),
+            active: self.active.clone(),
+            logs: self.logs.clone(),
+        }
+    }
+
+    /// Counts a path begun: whether the run is past the most paths it follows.
+    fn past_cap(&self) -> bool {
+        self.paths
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            >= MAX_PATHS
     }
 
     fn uf(&mut self, name: &'static str, args: Vec<Sort>, result: Sort) -> u32 {
@@ -1742,9 +1803,12 @@ impl Machine {
     /// Runs every path from `start`.
     pub(crate) fn run(&mut self, start: Path, hooks: &mut dyn Hooks) {
         let mut work = vec![start];
-        while let Some(mut p) = work.pop() {
-            self.paths += 1;
-            if self.paths > MAX_PATHS {
+        loop {
+            if work.len() > 1 {
+                hooks.split(self, &mut work);
+            }
+            let Some(mut p) = work.pop() else { break };
+            if self.past_cap() {
                 let view = p.view.clone();
                 self.leaves.push(Leaf {
                     cond: p.cond,

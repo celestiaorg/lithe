@@ -7,7 +7,9 @@ use super::super::bv::{Arena, Sort, T};
 use super::super::sevm::{Code, Env, Known, Machine, Own, View, GHOST_W};
 use super::super::smt::Session;
 use super::super::Outcome;
-use super::{claims, loops, Calldata, Entry, InvHook, Params, Phase, Run, Setup, Subject};
+use super::{
+    claim_rows, claims, loops, Calldata, Entry, InvHook, Params, Phase, Run, Setup, Subject,
+};
 use crate::gen::certify::{FuncCert, InlineCert, Loc};
 use crate::word::Word;
 use std::collections::HashMap;
@@ -89,8 +91,10 @@ pub(super) fn prove_body(
             return vec![("every claim".to_string(), Outcome::Unknown(why))];
         }
     };
-    loops::loop_claims(setup, &mut run, &phase.entry);
-    claims(setup, &mut run, &phase, subject, Calldata::Any)
+    let said = loops::loop_claims(setup, &mut run, &phase.entry);
+    let (_, unproved) = loops::loop_rows(setup, said);
+    let rows = claims(setup, &mut run, &phase, subject, Calldata::Any);
+    claim_rows(vec![rows], &unproved)
 }
 
 fn start(setup: &Setup, cert: &FuncCode, f: &crate::ast::Func) -> Result<Run, String> {
@@ -250,7 +254,7 @@ fn start(setup: &Setup, cert: &FuncCode, f: &crate::ast::Func) -> Result<Run, St
     if cert.exit.is_some() {
         Machine::note_path(&mut path, CALLER);
     }
-    let mut hook = InvHook { setup };
+    let mut hook = InvHook { setup, split: None };
     m.run(path, &mut hook);
     let transient = view.transient;
     Ok(Run {
