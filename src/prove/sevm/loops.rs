@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::bv::Written;
-use super::{note, End, Hooks, Machine, Mem, Path, Sort, Step, Went, GHOST_W, MAX_PATHS, T};
+use super::{note, End, Hooks, Machine, Mem, Path, Sort, Step, Went, GHOST_W, T};
 use crate::word::Word;
 
 /// How many times a summary runs its loop's iterations before it gives up.
@@ -78,6 +78,7 @@ pub(crate) struct LoopClaim {
 
 /// One round of a summary: the storage its head state keeps, and the roots its stores
 /// reached beyond that.
+#[derive(Clone)]
 pub(super) struct Summary {
     written: Written,
     grown: Written,
@@ -561,8 +562,7 @@ impl Machine {
         let mut work = vec![start];
         let (mut backs, mut exits) = (Vec::new(), Vec::new());
         while let Some(mut p) = work.pop() {
-            self.paths += 1;
-            if self.paths > MAX_PATHS {
+            if self.past_cap() {
                 self.end(
                     &mut p,
                     End::Cut("the code has more paths than the prover follows".to_string()),

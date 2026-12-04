@@ -250,7 +250,7 @@ The report names the runtime by its size and hash, so a proof can be matched to 
 
 `lithe prove` also proves the specs of the source with the [source prover](#the-source-prover), which takes a fraction of the time. The bytecode's verdict is the result; under a claim the bytecode does not prove, the report shows the source's verdict too: a counterexample in the source's terms, or a claim the source proves, which the bytecode breaks. `lithe prove --source` runs the source prover alone, as a quick first pass while writing specs.
 
-`lithe prove` gives each question `--timeout` seconds of the solver's CPU time, 30 by default, so a busy machine takes longer but proves the same. It proves a claim for each of the machine's cores at once, or `--jobs` claims; each claim's solvers run as processes of their own, at a lower priority than the rest of the machine's work. It exits `0` when everything is proved, `1` when a claim fails, `2` on a usage error, and `3` when something is unknown or not proved.
+`lithe prove` gives each question `--timeout` seconds of the solver's CPU time, 30 by default, so a busy machine takes longer but proves the same. It proves a claim for each of the machine's cores at once, or `--jobs` claims, and splits the paths of a long run among the cores the others leave free; each claim's solvers run as processes of their own, at a lower priority than the rest of the machine's work. It exits `0` when everything is proved, `1` when a claim fails, `2` on a usage error, and `3` when something is unknown or not proved.
 
 ### Invariants
 

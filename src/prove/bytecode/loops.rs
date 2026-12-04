@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use super::super::bspec::{self, Reader};
 use super::super::sevm::{LoopHint, Machine, Path};
 use super::super::Outcome;
-use super::{ask, calldata_watch, rank, Entry, InvHook, Run, Setup, Watch};
+use super::{ask, calldata_watch, rank, Entry, InvHook, Run, Said, Setup, Watch};
 use crate::ast::*;
 use crate::check::{Checked, Pack, TyKind};
 use crate::gen::certify::{Loc, LoopCert};
@@ -381,17 +381,12 @@ pub(super) fn env_word(m: &Machine, op: u8) -> Option<super::super::bv::T> {
     }
 }
 
-/// The run's loop claims, each source loop's worst outcome as it starts and as each
-/// iteration keeps it; and the notes of the loops whose claims are not proved, on which a
-/// proof cannot stand.
-pub(super) fn loop_claims(
-    setup: &Setup,
-    run: &mut Run,
-    entry: &Entry,
-) -> Vec<(usize, bool, Outcome)> {
+/// What a run's machine says of the loop claims its paths reached, each with the notes of
+/// the loops its path passed, in the order the paths reached them.
+pub(super) fn loop_claims(setup: &Setup, run: &mut Run, entry: &Entry) -> Vec<LoopSaid> {
     let m = &mut run.m;
     let claims = std::mem::take(&mut m.loop_claims);
-    let mut out: Vec<(usize, bool, Outcome, Vec<String>)> = Vec::new();
+    let mut out = Vec::new();
     for c in claims {
         if setup.loops[c.id]
             .as_ref()
@@ -399,8 +394,8 @@ pub(super) fn loop_claims(
         {
             continue;
         }
-        let o = match c.goal {
-            Err(why) => Outcome::Unknown(why),
+        let said = match c.goal {
+            Err(why) => Said::Is(Outcome::Unknown(why)),
             Ok(t) => {
                 let mut q = c.cond.clone();
                 q.push(m.a.not(t));
@@ -414,21 +409,37 @@ pub(super) fn loop_claims(
                 ask(setup, m, &q, &w, &c.approx, false)
             }
         };
-        match out
-            .iter_mut()
-            .find(|(id, kept, ..)| *id == c.id && *kept == c.kept)
-        {
+        out.push((c.id, c.kept, said, c.approx));
+    }
+    out
+}
+
+/// A loop claim as a path reached it: the loop, whether after an iteration, what the path
+/// says of it, and the notes of the loops the path passed.
+pub(super) type LoopSaid = (usize, bool, Said, Vec<String>);
+
+/// A run's loop claims, each source loop's worst outcome as it starts and as each
+/// iteration keeps it; and the notes of the loops whose claims are not proved, on which a
+/// proof cannot stand.
+pub(super) fn loop_rows(
+    setup: &Setup,
+    said: Vec<LoopSaid>,
+) -> (Vec<(usize, bool, Outcome)>, Vec<String>) {
+    let mut out: Vec<(usize, bool, Outcome, Vec<String>)> = Vec::new();
+    for (id, kept, said, approx) in said {
+        let o = said.outcome(&[]);
+        match out.iter_mut().find(|row| row.0 == id && row.1 == kept) {
             Some(row) => {
                 if rank(&o) > rank(&row.2) {
                     row.2 = o;
                 }
-                for n in c.approx {
+                for n in approx {
                     if !row.3.contains(&n) {
                         row.3.push(n);
                     }
                 }
             }
-            None => out.push((c.id, c.kept, o, c.approx)),
+            None => out.push((id, kept, o, approx)),
         }
     }
     // A loop that starts inside one whose invariants are not proved is not proved either.
@@ -449,13 +460,13 @@ pub(super) fn loop_claims(
             }
         }
         if !changed {
-            m.unproved = unproved;
-            break;
+            let rows = out
+                .into_iter()
+                .map(|(id, kept, o, _)| (id, kept, o))
+                .collect();
+            return (rows, unproved);
         }
     }
-    out.into_iter()
-        .map(|(id, kept, o, _)| (id, kept, o))
-        .collect()
 }
 
 /// The note a summary of the loop at `place` leaves on its paths.

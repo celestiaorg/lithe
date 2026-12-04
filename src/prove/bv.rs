@@ -99,6 +99,7 @@ pub(crate) enum Node {
 /// no record in a map reaches from one to the other.
 pub(crate) const FAR_BITS: u32 = 64;
 
+#[derive(Clone)]
 pub(crate) struct Arena {
     nodes: Vec<Node>,
     sorts: Vec<Sort>,
@@ -131,9 +132,9 @@ pub(crate) struct Arena {
     /// roots the loop writes, under which the two may differ.
     pub frames: HashMap<T, (T, Written)>,
     /// Each term's free symbols, once asked for: see `symbols`.
-    symbols: HashMap<T, std::rc::Rc<Vec<u32>>>,
+    symbols: HashMap<T, std::sync::Arc<Vec<u32>>>,
     /// Each term's hashes of unknown bytes, once asked for.
-    hashes: HashMap<T, std::rc::Rc<Vec<T>>>,
+    hashes: HashMap<T, std::sync::Arc<Vec<T>>>,
     /// Bounds every path of a run keeps on some words, such as the calldata's size, from
     /// the assumptions it starts with: the least and the most each can be.
     ranges: HashMap<T, (u64, u64)>,
@@ -512,7 +513,7 @@ impl Arena {
 
     /// The symbols a term is made of, sorted: each variable, each function, and the hash of
     /// each length, which the keccak facts tie together.
-    pub(crate) fn symbols(&mut self, t: T) -> std::rc::Rc<Vec<u32>> {
+    pub(crate) fn symbols(&mut self, t: T) -> std::sync::Arc<Vec<u32>> {
         if let Some(s) = self.symbols.get(&t) {
             return s.clone();
         }
@@ -528,13 +529,13 @@ impl Arena {
         }
         out.sort_unstable();
         out.dedup();
-        let out = std::rc::Rc::new(out);
+        let out = std::sync::Arc::new(out);
         self.symbols.insert(t, out.clone());
         out
     }
 
     /// The hashes of unknown bytes in `t`.
-    fn hashes(&mut self, t: T) -> std::rc::Rc<Vec<T>> {
+    fn hashes(&mut self, t: T) -> std::sync::Arc<Vec<T>> {
         if let Some(h) = self.hashes.get(&t) {
             return h.clone();
         }
@@ -548,7 +549,7 @@ impl Arena {
         }
         out.sort_unstable();
         out.dedup();
-        let out = std::rc::Rc::new(out);
+        let out = std::sync::Arc::new(out);
         self.hashes.insert(t, out.clone());
         out
     }
