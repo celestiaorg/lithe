@@ -163,6 +163,7 @@ mod lint;
 mod modules;
 mod packages;
 mod parse;
+mod proof_cache;
 mod prove;
 mod resolve;
 mod route;
@@ -179,12 +180,13 @@ pub use index::{Completion, Def, File, Index, Kind, Ref, Signature, Span};
 pub use lint::{lint_paths, lithe_files, Lint};
 pub use modules::{import_path, ModuleCache, Sources};
 pub use packages::{add, install, packages, Add};
+pub use proof_cache::prove_cached;
 pub use prove::{serve_if_child, Proof, ProveOptions};
 pub use route::{
     Abi, AbiError, AbiFormat, AbiItem, Constructor, Event, EventParam, Fallback, Function, Param,
     Receive, StateMutability,
 };
-pub use split::{EvmVersion, Options, DEPLOYER, SIZE_LIMIT};
+pub use split::{cache_dir, EvmVersion, Options, DEPLOYER, SIZE_LIMIT};
 
 /// Whether `path` is an import path: `std/`, `./`, `../`, or a package, and lowercase names.
 pub fn is_module_path(path: &str) -> bool {

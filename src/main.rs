@@ -207,13 +207,14 @@ fn main() {
     }
 }
 
-/// `lithe prove file.lithe [--timeout seconds] [--jobs n] [--source | --code code]`, with
-/// the build flags for the bytecode it proves. Exits 0 when every obligation is proved, 1
+/// `lithe prove file.lithe [--timeout seconds] [--jobs n] [--no-cache] [--source | --code code]`,
+/// with the build flags for the bytecode it proves. Exits 0 when every obligation is proved, 1
 /// when one fails or the file does not compile, 2 on a usage error, and 3 when one is
 /// unknown.
 fn prove(mut args: Vec<String>) -> ! {
     let mut opts = lithe::ProveOptions::default();
     let flags = build_flags(&mut args);
+    let cache = proof_cache(take_switch(&mut args, "--no-cache"));
     let mut files = Vec::new();
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -248,8 +249,11 @@ fn prove(mut args: Vec<String>) -> ! {
             Err(msg) => usage_exit(&msg),
         }
     }
-    match lithe::prove(&Sources::disk(), Path::new(file), &opts) {
-        Ok(proof) => {
+    match lithe::prove_cached(&Sources::disk(), Path::new(file), &opts, cache.as_deref()) {
+        Ok((proof, hit)) => {
+            if hit {
+                eprintln!("read from the cache: proved before by this build of lithe (--no-cache proves again)");
+            }
             print!("{}", proof.text);
             std::process::exit(if proof.failed > 0 {
                 1
@@ -261,6 +265,11 @@ fn prove(mut args: Vec<String>) -> ! {
         }
         Err(err) => fail(&[err], Some(Path::new(file))),
     }
+}
+
+/// Where `lithe prove` keeps its results, unless `--no-cache` or an empty `LITHE_CACHE_DIR`.
+fn proof_cache(no_cache: bool) -> Option<std::path::PathBuf> {
+    lithe::cache_dir().filter(|_| !no_cache)
 }
 
 /// Runtime code from `--code`: hex, with or without `0x`, or a file of hex or of bytes.
@@ -664,7 +673,7 @@ usage: lithe compile file.lithe
        lithe analysis file.lithe
        lithe errors file.lithe
        lithe specs file.lithe
-       lithe prove file.lithe [--timeout seconds] [--jobs n]
+       lithe prove file.lithe [--timeout seconds] [--jobs n] [--no-cache]
                               [--source | --code <hex|file>]
        lithe lint [--fix] path...
        lithe storage file.lithe
@@ -696,6 +705,10 @@ where it explains one; it also takes
        --code <hex|file>             prove this runtime code, as deployed, instead
        --timeout <seconds>           the solver's CPU time for each question, default 30
        --jobs <n>                    claims proved at once, default one per core
+       --no-cache                    prove again, without reading or writing the cache;
+                                     a result is cached only when every claim is proved,
+                                     keyed by the build of lithe, every file the proof
+                                     reads, and the options other than --jobs
 
 compile also takes
        --check-specs                 a test build that checks the contract's specs as it
@@ -720,13 +733,23 @@ when it changes; abi writes each contract's and each interface's ABI there, as
        --flat                        write <Name>.abi.json, without the file's folder
        --clean                       remove ABI files of the format the build didn't
                                      write, unless a file failed
-builds are cached in ~/.cache/lithe; set LITHE_CACHE_DIR to move it, or empty to turn it off"
+builds and proofs are cached in ~/.cache/lithe; set LITHE_CACHE_DIR to move it, or empty to
+turn it off, and delete the directory to clear it"
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_cache_and_an_empty_cache_dir_turn_the_proof_cache_off() {
+        std::env::set_var("LITHE_CACHE_DIR", "/tmp/lithe-proof-cache");
+        assert!(proof_cache(false).is_some());
+        assert_eq!(proof_cache(true), None);
+        std::env::set_var("LITHE_CACHE_DIR", "");
+        assert_eq!(proof_cache(false), None);
+    }
 
     /// A directory build takes each file's fork from its nearest `lithe.toml`, and
     /// `--evm-version` overrides it.
