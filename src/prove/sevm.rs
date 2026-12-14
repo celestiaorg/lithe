@@ -548,10 +548,15 @@ impl Machine {
     /// A copy of the run as it stands between paths, to run some of its paths elsewhere:
     /// with what the paths so far found as context, without their leaves, commits, stores,
     /// and loop claims, which the run itself answers for, and with sessions of its own.
-    pub(crate) fn fork(&self) -> Machine {
-        Machine {
+    /// None when the run's solver can't start a twin, so the run keeps its paths.
+    pub(crate) fn fork(&self) -> Option<Machine> {
+        let session = match &self.session {
+            Some(s) => Some(s.twin().ok()?),
+            None => None,
+        };
+        Some(Machine {
             a: self.a.clone(),
-            session: self.session.as_ref().and_then(|s| s.twin().ok()),
+            session,
             env: self.env.clone(),
             tracked: self.tracked.clone(),
             epochs: self.epochs.clone(),
@@ -591,7 +596,7 @@ impl Machine {
             apart_known: self.apart_known.clone(),
             active: self.active.clone(),
             logs: self.logs.clone(),
-        }
+        })
     }
 
     /// Counts a path begun: whether the run is past the most paths it follows.

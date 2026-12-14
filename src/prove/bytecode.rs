@@ -724,8 +724,9 @@ fn explore<'scope, 'env>(
                     None => return,
                 }
             };
+            let Some(m) = m.fork() else { return };
             let fork = Run {
-                m: m.fork(),
+                m,
                 params: rest.0.clone(),
                 pre: rest.1.clone(),
                 old: rest.2.clone(),
@@ -1505,8 +1506,7 @@ fn bind_facets(built: &Built) -> Result<Vec<(Word, Vec<u8>)>, String> {
     Ok(out)
 }
 
-/// Starts a run of a phase, from calldata of one kind, and runs every path.
-/// A run of a phase, and the path it starts with.
+/// Starts a run of a phase, from calldata of one kind: the run, and the path it starts with.
 fn start(setup: &Setup, phase: &Phase, how: Calldata) -> Result<(Run, Path), String> {
     let entry = &phase.entry;
     let mut a = Arena::new();
@@ -3110,8 +3110,8 @@ fn fresh(checked: &Checked, m: &mut Machine, ty: usize) -> Option<SVal> {
     })
 }
 
-/// The first phase of each path of a run: how it ended, and in what state.
-/// How each path's first phase ends: at a commit, `0`, or at the path's end, `1`.
+/// The first phase of each path of a run: how it ended, at a commit, `0`, or at the
+/// path's end, `1`, and in what state.
 fn firsts(m: &Machine) -> Vec<(u8, First)> {
     let mut out = Vec::new();
     for c in m.commits.iter().filter(|c| c.first) {
