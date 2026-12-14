@@ -173,6 +173,9 @@ pub(crate) struct Session {
     /// An interrupt the solver may not have taken, as when it answered on its own as the
     /// interrupt came: it may cancel a later command, so the next question starts anew.
     tainted: bool,
+    /// How many times longer by the clock the solver last took than the time of its own it
+    /// used, as it does among more solvers than the machine has cores: see `ask_script`.
+    slowed: f64,
 }
 
 /// A question's time is the solver's CPU time, which a busy machine does not shorten, as it
@@ -422,6 +425,7 @@ impl Session {
             brief: 500,
             broken: false,
             tainted: false,
+            slowed: 1.0,
             log: std::env::var_os("LITHE_PROVE_LOG").and_then(|dir| {
                 static SESSIONS: std::sync::atomic::AtomicUsize =
                     std::sync::atomic::AtomicUsize::new(0);
@@ -473,6 +477,7 @@ impl Session {
         fresh.bare = self.bare;
         fresh.brief = self.brief;
         fresh.asked = self.asked;
+        fresh.slowed = self.slowed;
         *self = fresh;
         Ok(())
     }
@@ -788,17 +793,40 @@ impl Session {
             return String::new();
         }
         let brief = self.timeout_ms.min(ms);
-        // The solver's own clock stops it from inside its search, where an interrupt can be
-        // taken late, past an answer, and cost the session.
-        let mut out = format!("{top}(set-option :timeout {brief})\n(push 1)\n");
+        let mut out = format!("{top}(push 1)\n");
         for a in asserts {
             out.push_str(&format!("(assert {a})\n"));
         }
-        if self.send_read(&out).is_err() || self.broken {
-            return String::new();
-        }
         let began = std::time::Instant::now();
-        let answer = self.timed("(check-sat)\n", brief).unwrap_or_default();
+        let mut answer = String::new();
+        // The solver's own clock stops it from inside its search, where an interrupt can be
+        // taken late, past an answer, and cost the session. That clock is the wall's, and a
+        // solver sharing its core with others gets less than its time by it: the clock is
+        // set by how slowed the solver last was, and a search it stops well short of its
+        // time is asked once more, slowed as that one was.
+        for again in [true, false] {
+            let own = (brief as f64 * self.slowed) as u64;
+            out.push_str(&format!("(set-option :timeout {own})\n"));
+            if self.send_read(&out).is_err() || self.broken {
+                return String::new();
+            }
+            out.clear();
+            let (asked, cpu) = (Instant::now(), cpu_time(self.pid));
+            answer = self.timed("(check-sat)\n", brief).unwrap_or_default();
+            let (wall, used) = (asked.elapsed(), cpu.zip(cpu_time(self.pid)));
+            let Some(used) = used.map(|(was, now)| now.saturating_sub(was)) else {
+                break;
+            };
+            let by_the_clock = answer == "unknown" && wall >= Duration::from_millis(own);
+            if !by_the_clock || self.tainted || self.stopped() {
+                break;
+            }
+            self.slowed =
+                (wall.as_secs_f64() / used.as_secs_f64().max(0.001)).clamp(1.0, f64::from(SLACK));
+            if !again || used >= Duration::from_millis(brief * 3 / 4) {
+                break;
+            }
+        }
         if let Some(log) = &mut self.log {
             let _ = writeln!(
                 log,
