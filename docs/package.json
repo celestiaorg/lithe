@@ -27,5 +27,8 @@
   },
   "devDependencies": {
     "prettier": "^3.9.9"
+  },
+  "overrides": {
+    "toml": "^5.0.1"
   }
 }
