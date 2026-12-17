@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::bspec::Kind;
 use super::bv::{small, Arena, Node, Op, Sort, T};
-use super::smt::{Reply, Session};
+use super::smt::{race, Reply, Session};
 use crate::word::Word;
 
 mod loops;
@@ -55,6 +55,7 @@ struct Call {
 }
 
 /// The bytes a run executes.
+#[derive(Clone)]
 pub(crate) struct Code {
     pub bytes: Vec<u8>,
     jumpdests: Vec<bool>,
@@ -89,6 +90,7 @@ impl Code {
 }
 
 /// What a run's world gives it: the same on every path.
+#[derive(Clone)]
 pub(crate) struct Env {
     pub caller: T,
     pub origin: T,
@@ -125,6 +127,7 @@ pub(crate) struct Env {
 }
 
 /// Code at an address the build fixes.
+#[derive(Clone)]
 pub(crate) struct Known {
     pub address: Word,
     pub code: Code,
@@ -240,6 +243,7 @@ enum Typed {
 }
 
 /// A stretch of a run between commits, from the state it starts in.
+#[derive(Clone)]
 pub(crate) struct Epoch {
     pub start: View,
     /// The run starts from empty storage, whose totals are known.
@@ -305,6 +309,10 @@ pub(crate) trait Hooks {
     ) -> Result<Vec<T>, String> {
         Ok(Vec::new())
     }
+
+    /// Between two paths of a run, with `work` the paths still to run: may take the first,
+    /// which the run would reach last, to run elsewhere on a fork of `m`.
+    fn split(&mut self, _m: &Machine, _work: &mut Vec<Path>) {}
 }
 
 #[derive(Clone)]
@@ -366,7 +374,8 @@ pub(crate) struct Machine {
     /// hold, or why the prover cannot tell.
     pub stores: Vec<(Vec<T>, Result<T, String>, Vec<String>)>,
     ufs: HashMap<&'static str, u32>,
-    paths: usize,
+    /// The paths the run and its forks have begun, against `MAX_PATHS`.
+    paths: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Paths a step split off, besides the one it returns.
     spawned: Vec<Path>,
     /// A calldata read at an unknown offset, where the run fixes the parameters' words.
@@ -376,9 +385,6 @@ pub(crate) struct Machine {
     /// What the loops' invariants claim, at each loop's start and after each iteration.
     pub loop_claims: Vec<LoopClaim>,
     summaries: Vec<loops::Summary>,
-    /// The notes of the loops whose invariants the run does not prove: a proof whose
-    /// path passes one is unknown.
-    pub unproved: Vec<String>,
     /// A session without the facts, for questions apart from them.
     side: Option<Session>,
     /// A session without the facts for the narrowest slices of claims, which may take
@@ -389,6 +395,14 @@ pub(crate) struct Machine {
     moved: HashMap<T, T>,
     /// A session that asks questions as integers.
     ints: Option<Ints>,
+    /// A session with the facts, and one that asks as integers, for a second question
+    /// asked at once.
+    twin: Option<Session>,
+    twin_ints: Option<Ints>,
+    /// A branch question ran out of its time in this run, and the longest, in seconds, a
+    /// solver took to prove a side of a branch cannot happen: see `race_sides`.
+    timed_out: bool,
+    slowest_unsat: f64,
     /// How many questions of whether a path can go on each session answered: the one
     /// without the facts, the integers, and the main one.
     pub asked: [usize; 3],
@@ -412,7 +426,7 @@ pub(crate) struct Machine {
     /// The stack places, by entry and the stack's height, where calls of a routine had
     /// different constants.
     widened: HashSet<(usize, usize, usize)>,
-    routines: HashMap<routines::Shape, Option<std::rc::Rc<routines::Routine>>>,
+    routines: HashMap<routines::Shape, Option<std::sync::Arc<routines::Routine>>>,
     /// What `apart` found of each question it asked.
     apart_known: HashMap<Vec<T>, bool>,
     /// The routines whose summaries are running, and the memory each writes.
@@ -458,6 +472,23 @@ enum Slot {
     Unknown(String),
 }
 
+/// The integer session's answer: `sat` counts only when `exact`, its question the whole one.
+fn int_reply(answer: &str, exact: bool) -> Reply {
+    match answer {
+        "unsat" => Reply::Unsat,
+        "sat" if exact => Reply::Sat(Vec::new()),
+        _ => Reply::Unknown(answer.to_string()),
+    }
+}
+
+/// Milliseconds a branch question gets as integers.
+const INT_BRIEF: u64 = 300;
+
+/// Milliseconds a branch question gets at least, once the run's have begun to run out of
+/// time, and how many times the longest proof that a side cannot happen it gets.
+const LEAST_BRIEF: u64 = 100;
+const UNSAT_HEADROOM: f64 = 4.0;
+
 fn word(v: u64) -> Word {
     Word::from_u64(v)
 }
@@ -483,17 +514,20 @@ impl Machine {
             typed: Vec::new(),
             stores: Vec::new(),
             ufs: HashMap::new(),
-            paths: 0,
+            paths: Default::default(),
             spawned: Vec::new(),
             aliased: false,
             hints: HashMap::new(),
             loop_claims: Vec::new(),
             summaries: Vec::new(),
-            unproved: Vec::new(),
             side: None,
             slices: None,
             moved: HashMap::new(),
             ints: None,
+            twin: None,
+            twin_ints: None,
+            timed_out: false,
+            slowest_unsat: 0.0,
             asked: [0; 3],
             spent: [0.0; 4],
             fact_symbols: HashSet::new(),
@@ -509,6 +543,67 @@ impl Machine {
             active: Vec::new(),
             logs: Vec::new(),
         }
+    }
+
+    /// A copy of the run as it stands between paths, to run some of its paths elsewhere:
+    /// with what the paths so far found as context, without their leaves, commits, stores,
+    /// and loop claims, which the run itself answers for, and with sessions of its own.
+    /// None when the run's solver can't start a twin, so the run keeps its paths.
+    pub(crate) fn fork(&self) -> Option<Machine> {
+        let session = match &self.session {
+            Some(s) => Some(s.twin().ok()?),
+            None => None,
+        };
+        Some(Machine {
+            a: self.a.clone(),
+            session,
+            env: self.env.clone(),
+            tracked: self.tracked.clone(),
+            epochs: self.epochs.clone(),
+            leaves: Vec::new(),
+            commits: Vec::new(),
+            keys: self.keys.clone(),
+            key_facts: self.key_facts.clone(),
+            types: self.types.clone(),
+            typed: self.typed.clone(),
+            stores: Vec::new(),
+            ufs: self.ufs.clone(),
+            paths: self.paths.clone(),
+            spawned: Vec::new(),
+            aliased: false,
+            hints: self.hints.clone(),
+            loop_claims: Vec::new(),
+            summaries: self.summaries.clone(),
+            side: None,
+            slices: None,
+            moved: self.moved.clone(),
+            ints: None,
+            twin: None,
+            twin_ints: None,
+            timed_out: self.timed_out,
+            slowest_unsat: self.slowest_unsat,
+            asked: [0; 3],
+            spent: [0.0; 4],
+            fact_symbols: self.fact_symbols.clone(),
+            facts_seen: self.facts_seen,
+            ret: self.ret,
+            stops: self.stops.clone(),
+            watch: self.watch.clone(),
+            loop_routines: self.loop_routines.clone(),
+            found: self.found.clone(),
+            widened: self.widened.clone(),
+            routines: self.routines.clone(),
+            apart_known: self.apart_known.clone(),
+            active: self.active.clone(),
+            logs: self.logs.clone(),
+        })
+    }
+
+    /// Counts a path begun: whether the run is past the most paths it follows.
+    fn past_cap(&self) -> bool {
+        self.paths
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            >= MAX_PATHS
     }
 
     fn uf(&mut self, name: &'static str, args: Vec<Sort>, result: Sort) -> u32 {
@@ -997,6 +1092,7 @@ impl Machine {
 
     /// `check`, or with `quick`, a brief try that gives up sooner.
     pub(crate) fn check_with(&mut self, conds: &[T], watch: &[T], quick: bool) -> Reply {
+        let conds = &self.question(conds);
         if conds.iter().any(|c| self.a.cbool(*c) == Some(false)) {
             return Reply::Unsat;
         }
@@ -1007,24 +1103,110 @@ impl Machine {
         {
             return Reply::Unsat;
         }
+        if quick || self.session.is_none() {
+            return match self.session.as_mut() {
+                Some(s) => s.check(&self.a, conds, watch, quick),
+                None => Reply::Unknown("there is no solver".to_string()),
+            };
+        }
         // A claim's question is often sums and comparisons, which the solver settles as
         // integers in a moment and as bitvectors in seconds, or not at all: a claim gets
-        // seconds as integers, so a slow machine's solver does not miss it there.
-        if !quick && self.session.is_some() && self.as_integers(conds, 3000) == Some(false) {
-            return Reply::Unsat;
-        }
-        if !quick && self.sliced(conds) {
-            return Reply::Unsat;
-        }
+        // seconds as integers, so a slow machine's solver does not miss it there. Its
+        // slices and the whole question go to the solvers of their own at the same time.
+        let int = self.int_question(conds, false);
+        let slices = self.slices(conds);
         let mut conds = conds.to_vec();
-        if !quick {
-            let more = self.instances(&conds);
-            conds.extend(more);
+        let more = self.instances(&conds);
+        conds.extend(more);
+        for &(narrow, _) in &slices {
+            let session = self.session.as_ref();
+            if narrow && self.slices.is_none() {
+                self.slices = session.and_then(|s| s.beside().ok()).map(|mut s| {
+                    s.brief = 3000;
+                    s
+                });
+            }
+            if !narrow && self.side.is_none() {
+                self.side = session.and_then(|s| s.beside().ok());
+            }
         }
-        match self.session.as_mut() {
-            Some(s) => s.check(&self.a, &conds, watch, quick),
-            None => Reply::Unknown("there is no solver".to_string()),
+        let mut chain = Vec::new();
+        for (narrow, question) in slices {
+            let s = if narrow {
+                &mut self.slices
+            } else {
+                &mut self.side
+            };
+            if let Some(Ok(q)) = s.as_mut().map(|s| s.prepare(&self.a, &question, &[], true)) {
+                chain.push((narrow, q));
+            }
         }
+        let Some(session) = self.session.as_mut() else {
+            return Reply::Unknown("there is no solver".to_string());
+        };
+        let q = session.prepare(&self.a, &conds, watch, false);
+        let mut stoppers = vec![(0, session.stopper())];
+        let mut asks: Vec<(usize, Box<dyn FnOnce() -> Reply + Send + '_>)> = vec![(
+            0,
+            Box::new(|| match q {
+                Ok(q) => session.run(&q),
+                Err(reply) => reply,
+            }),
+        )];
+        if let (Some((top, asserts, _)), Some(ints)) = (int, self.ints.as_mut()) {
+            stoppers.push((0, ints.session.stopper()));
+            let s = &mut ints.session;
+            asks.push((
+                0,
+                Box::new(move || int_reply(&s.ask_script(&top, &asserts, 3000), false)),
+            ));
+        }
+        if !chain.is_empty() {
+            let (mut narrow_s, mut side_s) = (self.slices.as_mut(), self.side.as_mut());
+            stoppers.extend(
+                narrow_s
+                    .iter()
+                    .chain(side_s.iter())
+                    .map(|s| (0, s.stopper())),
+            );
+            asks.push((
+                0,
+                Box::new(move || {
+                    let mut won = false;
+                    for (narrow, q) in chain {
+                        let s = if narrow { &mut narrow_s } else { &mut side_s };
+                        let Some(s) = s.as_deref_mut() else { continue };
+                        // The questions printed after one that settles still define what
+                        // later ones use.
+                        if won {
+                            s.stopper().stop();
+                        }
+                        // Only a session whose scopes are as its questions left them, before
+                        // and after, proves anything: an earlier question of the chain may
+                        // have left its assumptions in force.
+                        let sound = s.sound();
+                        let unsat = matches!(s.run(&q), Reply::Unsat);
+                        won |= unsat && sound && s.sound();
+                    }
+                    if won {
+                        Reply::Unsat
+                    } else {
+                        Reply::Unknown(String::new())
+                    }
+                }),
+            ));
+        }
+        let mut answers = race(&stoppers, asks, |_, r| match r {
+            Reply::Unknown(_) => Vec::new(),
+            _ => vec![0],
+        })
+        .into_iter();
+        let main = answers.next().unwrap();
+        if answers.any(|r| matches!(r, Reply::Unsat)) {
+            return Reply::Unsat;
+        }
+        let session = self.session.as_mut().unwrap();
+        session.settle(main, &self.a, &conds, watch, false)
     }
 
     /// What the quantified conditions among `conds` say of each calldata word they read:
@@ -1056,7 +1238,11 @@ impl Machine {
                 }
             }
         }
-        out
+        // In the shape the conditions' own reads of those words have.
+        let out = self.a.settle(out, conds);
+        out.into_iter()
+            .filter(|w| self.a.cbool(*w) != Some(true))
+            .collect()
     }
 
     /// The bytes of arrays `conds` read, by array and base: the offsets of each run of
@@ -1205,17 +1391,20 @@ impl Machine {
         out
     }
 
-    /// Whether the last of `conds` that is not a constant cannot hold with the conditions near
-    /// it alone: those that share a value with it, and then those that share one with them,
-    /// by a brief try. Arrays, which much of a path reads, link nothing. When a part cannot hold, neither
-    /// can the whole; the path's other conditions, often about memory its copies built,
-    /// are what make the whole question slow.
-    fn sliced(&mut self, conds: &[T]) -> bool {
+    /// Parts of `conds` to ask briefly whether they can hold, each with the facts about it:
+    /// the last of `conds` that is not a constant with the conditions near it alone, those
+    /// that share a value with it, and then those that share one with them. Arrays, which
+    /// much of a path reads, link nothing. When a part cannot hold, neither can the whole;
+    /// the path's other conditions, often about memory its copies built, are what make the
+    /// whole question slow. Each part is for the session without the facts, or with `true`,
+    /// the one for the narrowest slices, which may take longer.
+    fn slices(&mut self, conds: &[T]) -> Vec<(bool, Vec<T>)> {
+        let mut out = Vec::new();
         let Some(&last) = conds.iter().rev().find(|c| self.a.cbool(**c).is_none()) else {
-            return false;
+            return out;
         };
         if conds.len() < 8 {
-            return false;
+            return out;
         }
         let linking = |a: &Arena, s: u32| {
             s % 2 == 1
@@ -1241,9 +1430,7 @@ impl Machine {
                     .filter(|&f| self.reads_any(f, &reads))
                     .collect();
                 question.extend(part);
-                if self.slice_unsat(question) {
-                    return true;
-                }
+                out.push((true, question));
             }
         }
         let plain =
@@ -1269,9 +1456,7 @@ impl Machine {
                 .filter(|&f| self.a.symbols(f).iter().any(|s| near.contains(s)))
                 .collect();
             question.extend(part);
-            if self.apart_unsat(question) {
-                return true;
-            }
+            out.push((false, question));
         }
         let mut near: HashSet<u32> = self
             .a
@@ -1290,7 +1475,7 @@ impl Machine {
                 }
             }
             if part.len() == conds.len() || part.len() == asked {
-                return false;
+                break;
             }
             asked = part.len();
             // Asked of the session without the facts, with only the facts about what the
@@ -1308,15 +1493,13 @@ impl Machine {
                 .collect();
             let mut question = facts;
             question.extend(part.iter().copied());
-            if self.apart_unsat(question) {
-                return true;
-            }
+            out.push((false, question));
             for &c in &part {
                 let syms = self.a.symbols(c);
                 near.extend(syms.iter().copied().filter(|s| linking(&self.a, *s)));
             }
         }
-        false
+        out
     }
 
     /// The reads of storage in `t`.
@@ -1354,87 +1537,186 @@ impl Machine {
         false
     }
 
-    /// Whether `question`, a claim's narrowest slice, cannot hold, by a try of a few seconds.
-    fn slice_unsat(&mut self, question: Vec<T>) -> bool {
-        if self.slices.is_none() {
-            self.slices = self
-                .session
-                .as_ref()
-                .and_then(|s| s.beside().ok())
-                .map(|mut s| {
-                    s.brief = 3000;
-                    s
-                });
-        }
-        let Some(slices) = self.slices.as_mut() else {
-            return false;
-        };
-        matches!(slices.check(&self.a, &question, &[], true), Reply::Unsat)
-    }
-
-    /// Whether `question` cannot hold, by a brief try of the session without the facts.
-    fn apart_unsat(&mut self, question: Vec<T>) -> bool {
-        if self.side.is_none() {
-            self.side = self.session.as_ref().and_then(|s| s.beside().ok());
-        }
-        let Some(side) = self.side.as_mut() else {
-            return false;
-        };
-        matches!(side.check(&self.a, &question, &[], true), Reply::Unsat)
-    }
-
     /// Whether the assumptions can hold: `Some(false)` only when the solver proves they
     /// cannot. Without a solver, everything is possible.
     fn sat(&mut self, conds: &[T]) -> Option<bool> {
-        self.session.as_ref()?;
-        // Without its quantified facts a path only gains ways to go, and the solver answers
-        // far sooner.
-        let conds: Vec<T> = conds
-            .iter()
-            .copied()
-            .filter(|t| !self.a.has_forall(*t))
-            .collect();
-        let t = std::time::Instant::now();
-        let apart = self.sat_apart(&conds);
-        self.spent[0] += t.elapsed().as_secs_f64();
-        if let Some(Some(answer)) = apart {
-            self.asked[0] += 1;
-            return Some(answer);
-        }
-        let t = std::time::Instant::now();
-        let ints = self.as_integers(&conds, 300);
-        self.spent[1] += t.elapsed().as_secs_f64();
-        if let Some(answer) = ints {
-            self.asked[1] += 1;
-            return Some(answer);
-        }
-        self.asked[2] += 1;
-        let t = std::time::Instant::now();
-        let session = self.session.as_mut()?;
-        let reply = session.check(&self.a, &conds, &[], true);
-        self.spent[2] += t.elapsed().as_secs_f64();
-        match reply {
-            Reply::Unsat => Some(false),
-            Reply::Sat(_) => Some(true),
-            Reply::Unknown(_) => None,
-        }
+        self.sat_sides(&[conds])[0]
     }
 
-    /// Whether `conds` can hold together, asked of them as integers, with the facts:
-    /// `Some(false)` when they cannot, and `Some(true)` when they can and every condition
-    /// and fact translated, so the answer is the bitvectors' too. A condition or fact that
-    /// does not translate only weakens the question.
-    fn as_integers(&mut self, conds: &[T], ms: u64) -> Option<bool> {
+    /// `sat` of each of `sides`. Two sides are asked at once: the second of a twin of the main
+    /// session, which holds the same facts, and an integer session of its own.
+    fn sat_sides(&mut self, sides: &[&[T]]) -> Vec<Option<bool>> {
+        let mut out = vec![None; sides.len()];
+        if self.session.is_none() {
+            return out;
+        }
+        let mut left = Vec::new();
+        for (i, conds) in sides.iter().enumerate() {
+            // Without its quantified facts a path only gains ways to go, and the solver
+            // answers far sooner.
+            let conds: Vec<T> = conds
+                .iter()
+                .copied()
+                .filter(|t| !self.a.has_forall(*t))
+                .collect();
+            let t = std::time::Instant::now();
+            let apart = self.sat_apart(&conds);
+            self.spent[0] += t.elapsed().as_secs_f64();
+            if let Some(Some(answer)) = apart {
+                self.asked[0] += 1;
+                out[i] = Some(answer);
+            } else {
+                left.push((i, conds));
+            }
+        }
+        if left.len() == 2 && self.twin.is_none() {
+            self.twin = self.session.as_ref().and_then(|s| s.twin().ok());
+        }
+        if left.len() == 2 && self.twin.is_none() {
+            for (i, conds) in left {
+                out[i] = self.race_sides(&[conds])[0];
+            }
+            return out;
+        }
+        let conds: Vec<Vec<T>> = left.iter().map(|(_, c)| c.clone()).collect();
+        for ((i, _), answer) in left.iter().zip(self.race_sides(&conds)) {
+            out[*i] = answer;
+        }
+        out
+    }
+
+    /// `sat` of each of `sides`, past `sat_apart`, at once: each as integers and as
+    /// bitvectors, the first of a side's answers stopping the other.
+    ///
+    /// Only a proof that a side cannot happen changes where a path goes, and those come
+    /// quickly; a question that runs out of time is most often one whose side can happen, and
+    /// then so are the questions after it, which the same conditions make as slow. So once
+    /// one has run out, a question gets a few times the longest such a proof has taken in
+    /// this run, on this machine, and no less than `LEAST_BRIEF`.
+    fn race_sides(&mut self, sides: &[Vec<T>]) -> Vec<Option<bool>> {
+        let t = std::time::Instant::now();
+        let full = self.session.as_ref().map_or(0, |s| s.brief);
+        let brief = if self.timed_out {
+            let calibrated = (self.slowest_unsat * 1000.0 * UNSAT_HEADROOM) as u64;
+            calibrated.max(LEAST_BRIEF).min(full)
+        } else {
+            full
+        };
+        let ints: Vec<_> = (0..sides.len())
+            .map(|k| self.int_question(&sides[k], k == 1))
+            .collect();
+        let Some(main) = self.session.as_mut() else {
+            return vec![None; sides.len()];
+        };
+        let mut sessions = vec![main];
+        sessions.extend(self.twin.as_mut().filter(|_| sides.len() > 1));
+        let mut stoppers = Vec::new();
+        let mut asks: Vec<(usize, Box<dyn FnOnce() -> (Reply, f64) + Send + '_>)> = Vec::new();
+        let timed = |ask: Box<dyn FnOnce() -> Reply + Send + '_>| {
+            let began = std::time::Instant::now();
+            let reply = ask();
+            (reply, began.elapsed().as_secs_f64())
+        };
+        let mut at = Vec::new();
+        let int_sessions = [&mut self.ints, &mut self.twin_ints];
+        for (k, ((session, int), slot)) in
+            sessions.iter_mut().zip(ints).zip(int_sessions).enumerate()
+        {
+            let q = session.prepare(&self.a, &sides[k], &[], true);
+            stoppers.push((k, session.stopper()));
+            at.push((asks.len(), None));
+            asks.push((
+                k,
+                Box::new(move || {
+                    timed(Box::new(move || {
+                        session.brief = brief;
+                        let reply = match q {
+                            Ok(q) => session.run(&q),
+                            Err(reply) => reply,
+                        };
+                        session.brief = full;
+                        reply
+                    }))
+                }),
+            ));
+            if let (Some((top, asserts, exact)), Some(ints)) = (int, slot.as_mut()) {
+                stoppers.push((k, ints.session.stopper()));
+                at[k].1 = Some(asks.len());
+                let s = &mut ints.session;
+                let ms = brief.min(INT_BRIEF);
+                asks.push((
+                    k,
+                    Box::new(move || {
+                        timed(Box::new(move || {
+                            int_reply(&s.ask_script(&top, &asserts, ms), exact)
+                        }))
+                    }),
+                ));
+            }
+        }
+        let answers = race(&stoppers, asks, |k, (r, _)| match r {
+            Reply::Unknown(_) => Vec::new(),
+            _ => vec![k],
+        });
+        for (reply, took) in &answers {
+            if matches!(reply, Reply::Unsat) {
+                self.slowest_unsat = self.slowest_unsat.max(*took);
+            }
+        }
+        let mut answers: Vec<Option<(Reply, f64)>> = answers.into_iter().map(Some).collect();
+        let mut out = Vec::new();
+        for (k, (main, int)) in at.into_iter().enumerate() {
+            let int = int.and_then(|i| answers[i].take()).map(|(r, _)| r);
+            let (main, took) = answers[main].take().unwrap();
+            // No other answer stopped it: it ran for as long as it was given.
+            let ran_out = matches!(main, Reply::Unknown(_)) && took * 1000.0 >= 0.9 * brief as f64;
+            if ran_out && !matches!(int, Some(Reply::Unsat | Reply::Sat(_))) {
+                self.timed_out = true;
+            }
+            let (tier, reply) = match int {
+                Some(r @ (Reply::Unsat | Reply::Sat(_))) => (1, r),
+                _ => {
+                    let session = if k == 0 {
+                        self.session.as_mut()
+                    } else {
+                        self.twin.as_mut()
+                    };
+                    let session = session.unwrap();
+                    (2, session.settle(main, &self.a, &sides[k], &[], true))
+                }
+            };
+            self.asked[tier] += 1;
+            self.spent[tier] += t.elapsed().as_secs_f64();
+            out.push(match reply {
+                Reply::Unsat => Some(false),
+                Reply::Sat(_) => Some(true),
+                Reply::Unknown(_) => None,
+            });
+        }
+        out
+    }
+
+    /// The question whether `conds` can hold together as integers, with the facts, for the
+    /// integer session: the script it has not had, the conditions, and whether every
+    /// condition and fact translated, so that its `sat` is the bitvectors' too. A condition
+    /// or fact that does not translate only weakens the question.
+    /// With `twin`, for the twin's integer session.
+    fn int_question(&mut self, conds: &[T], twin: bool) -> Option<(String, Vec<String>, bool)> {
+        let slot = if twin {
+            &mut self.twin_ints
+        } else {
+            &mut self.ints
+        };
         // A session that can answer no more starts over, with every definition sent again.
-        if self.ints.as_ref().is_some_and(|i| !i.session.sound()) {
+        if slot.as_ref().is_some_and(|i| !i.session.sound()) {
             if std::env::var_os("LITHE_PROVE_DEBUG").is_some() {
                 eprintln!("the integer session starts over");
             }
-            self.ints = None;
+            *slot = None;
         }
-        if self.ints.is_none() {
+        if slot.is_none() {
             let session = self.session.as_ref()?.beside().ok()?;
-            self.ints = Some(Ints {
+            *slot = Some(Ints {
                 session,
                 lia: super::lia::Lia::default(),
                 sent: 0,
@@ -1442,7 +1724,7 @@ impl Machine {
                 exact: true,
             });
         }
-        let ints = self.ints.as_mut()?;
+        let ints = slot.as_mut()?;
         let mut top = String::new();
         while ints.facts < self.a.facts.len() {
             let f = self.a.facts[ints.facts];
@@ -1472,11 +1754,7 @@ impl Machine {
         }
         top.push_str(&ints.lia.script[ints.sent..]);
         ints.sent = ints.lia.script.len();
-        match ints.session.ask_script(&top, &asserts, ms).as_str() {
-            "unsat" => Some(false),
-            "sat" if exact => Some(true),
-            _ => None,
-        }
+        Some((top, asserts, exact))
     }
 
     /// `sat` of the last condition with only the conditions it shares a symbol with, when
@@ -1530,9 +1808,12 @@ impl Machine {
     /// Runs every path from `start`.
     pub(crate) fn run(&mut self, start: Path, hooks: &mut dyn Hooks) {
         let mut work = vec![start];
-        while let Some(mut p) = work.pop() {
-            self.paths += 1;
-            if self.paths > MAX_PATHS {
+        loop {
+            if work.len() > 1 {
+                hooks.split(self, &mut work);
+            }
+            let Some(mut p) = work.pop() else { break };
+            if self.past_cap() {
                 let view = p.view.clone();
                 self.leaves.push(Leaf {
                     cond: p.cond,
@@ -1855,6 +2136,7 @@ impl Machine {
                             let i = self.a.add(off, kk);
                             bytes.push(self.byte_in(&p.frame, i));
                         }
+                        let bytes = self.settled(p, bytes);
                         self.a.concat(&bytes)
                     }
                 };
@@ -2009,18 +2291,19 @@ impl Machine {
             0x57 => {
                 let (dest, c) = (pop!(), pop!());
                 let c = self.truth(c);
+                let c = self.settled(p, vec![c])[0];
                 match self.decide(p, c) {
                     Decided::Yes => {
                         // What the path implies, kept as a hint for later questions.
                         if self.a.cbool(c).is_none() {
-                            p.cond.push(c);
+                            self.assume(p, c);
                         }
                         return self.jump(p, dest);
                     }
                     Decided::No => {
                         if self.a.cbool(c).is_none() {
                             let not = self.a.not(c);
-                            p.cond.push(not);
+                            self.assume(p, not);
                         }
                     }
                     Decided::Both => {
@@ -2028,10 +2311,10 @@ impl Machine {
                             p.uncounted.push(head);
                         }
                         let mut taken = p.clone();
-                        taken.cond.push(c);
+                        self.assume(&mut taken, c);
                         taken.forks += 1;
                         let not = self.a.not(c);
-                        p.cond.push(not);
+                        self.assume(p, not);
                         p.forks += 1;
                         match self.jump(&mut taken, dest) {
                             Step::Next => return Step::Fork(Box::new(taken)),
@@ -2603,7 +2886,7 @@ impl Machine {
                 }
             }
             Machine::grow(p, o + n);
-            return Ok(out);
+            return Ok(self.settled(p, out));
         }
         if self.a.cval(off).is_none() {
             p.msize = None;
@@ -2618,7 +2901,36 @@ impl Machine {
             let i = self.a.add(off, kk);
             out.push(self.a.select(arr, i));
         }
-        Ok(out)
+        Ok(self.settled(p, out))
+    }
+
+    /// A claim's question: `conds` settled under themselves, with the keccak assumptions
+    /// about the hashes they have.
+    fn question(&mut self, conds: &[T]) -> Vec<T> {
+        let settled = self.a.settle_all(conds);
+        self.a.with_pairs(&settled)
+    }
+
+    /// `ts` with the comparisons the path's bounds on its words decide folded away, as a
+    /// call's return data read past a check of its size: the same values on the path.
+    fn settled(&mut self, p: &Path, ts: Vec<T>) -> Vec<T> {
+        self.a.settle(ts, &p.cond)
+    }
+
+    /// Adds `c` to the path's conditions. A comparison may bound words the others read:
+    /// then they are settled again, so the path's conditions and the terms built from here
+    /// on agree in shape, as the solver needs them to.
+    fn assume(&mut self, p: &mut Path, c: T) {
+        p.cond.push(c);
+        let inner = match *self.a.node(c) {
+            Node::Not(x) => x,
+            _ => c,
+        };
+        if let Node::Bin(Op::Ult | Op::Eq, x, _) = *self.a.node(inner) {
+            if self.a.width(x) == 256 {
+                p.cond = self.a.settle_all(&p.cond);
+            }
+        }
     }
 
     /// The memory `arr` was before the writes on top of it that miss the `n` bytes at
@@ -2650,6 +2962,17 @@ impl Machine {
             arr = below;
         }
         arr
+    }
+
+    /// Whether `question` cannot hold, by a brief try of the session without the facts.
+    fn apart_unsat(&mut self, question: Vec<T>) -> bool {
+        if self.side.is_none() {
+            self.side = self.session.as_ref().and_then(|s| s.beside().ok());
+        }
+        let Some(side) = self.side.as_mut() else {
+            return false;
+        };
+        matches!(side.check(&self.a, &question, &[], true), Reply::Unsat)
     }
 
     /// Whether `c` cannot hold on the path, by a brief try with only the path's conditions
@@ -2983,11 +3306,10 @@ impl Machine {
         }
         let mut yes = p.cond.clone();
         yes.push(c);
-        let can = self.sat(&yes);
         let mut no = p.cond.clone();
         no.push(not);
-        let cannot = self.sat(&no);
-        match (can, cannot) {
+        let sides = self.sat_sides(&[&yes, &no]);
+        match (sides[0], sides[1]) {
             (Some(false), Some(false)) => Decided::Never,
             (Some(false), _) => Decided::No,
             (_, Some(false)) => Decided::Yes,

@@ -99,6 +99,7 @@ pub(crate) enum Node {
 /// no record in a map reaches from one to the other.
 pub(crate) const FAR_BITS: u32 = 64;
 
+#[derive(Clone)]
 pub(crate) struct Arena {
     nodes: Vec<Node>,
     sorts: Vec<Sort>,
@@ -116,6 +117,11 @@ pub(crate) struct Arena {
     pub fixed: HashSet<Word>,
     /// The hashes of unknown bytes, outside quantifiers, in the order they were built.
     pub apps: Vec<T>,
+    /// What the keccak assumptions say of each two hashes of unknown bytes, which grow with
+    /// the square of the hashes: not facts every question carries. A claim gets those about
+    /// the hashes it has; a branch goes without, as a weaker question whose `unsat` still
+    /// holds of the whole.
+    pairs: Vec<(T, T, T)>,
     /// The lengths hashed inside a quantifier.
     pub quantified_lens: BTreeSet<u32>,
     /// Facts that hold of every value: what the keccak assumptions say about the hashes.
@@ -126,10 +132,18 @@ pub(crate) struct Arena {
     /// roots the loop writes, under which the two may differ.
     pub frames: HashMap<T, (T, Written)>,
     /// Each term's free symbols, once asked for: see `symbols`.
-    symbols: HashMap<T, std::rc::Rc<Vec<u32>>>,
+    symbols: HashMap<T, std::sync::Arc<Vec<u32>>>,
+    /// Each term's hashes of unknown bytes, once asked for.
+    hashes: HashMap<T, std::sync::Arc<Vec<T>>>,
     /// Bounds every path of a run keeps on some words, such as the calldata's size, from
     /// the assumptions it starts with: the least and the most each can be.
     ranges: HashMap<T, (u64, u64)>,
+    /// Bounds a path's conditions put on some words, while `settle` rebuilds under them:
+    /// the least and the most each can be, `u128::MAX` for no most.
+    assumed: HashMap<T, (u128, u128)>,
+    /// Facts `x + d <= y` a path's conditions give between words without wrapping, by
+    /// `(x, y)`: the most such `d`, while `settle` rebuilds under them.
+    related: HashMap<(T, T), i128>,
     /// How many reads through copies a read is inside, which `select` splits so far only.
     through: u32,
 }
@@ -196,7 +210,11 @@ impl Arena {
             frames: HashMap::new(),
             through: 0,
             symbols: HashMap::new(),
+            hashes: HashMap::new(),
+            pairs: Vec::new(),
             ranges: HashMap::new(),
+            assumed: HashMap::new(),
+            related: HashMap::new(),
         }
     }
 
@@ -211,11 +229,21 @@ impl Arena {
         self.ranges.insert(t, (lo, hi));
     }
 
-    /// The least and the most a word can be, when its shape and the run's bounds tell.
+    /// The least and the most a word can be, when its shape and the run's bounds tell: a
+    /// most of `u128::MAX` is no most at all.
     fn span(&self, t: T) -> Option<(u128, u128)> {
         if self.width(t) != 256 {
             return None;
         }
+        let own = self.shape_span(t);
+        match (own, self.assumed.get(&t)) {
+            (own, None) => own,
+            (None, Some(&a)) => Some(a),
+            (Some((lo, hi)), Some(&(alo, ahi))) => Some((lo.max(alo), hi.min(ahi))),
+        }
+    }
+
+    fn shape_span(&self, t: T) -> Option<(u128, u128)> {
         if let Some(&(lo, hi)) = self.ranges.get(&t) {
             return Some((u128::from(lo), u128::from(hi)));
         }
@@ -223,12 +251,221 @@ impl Arena {
             Node::Const(_, v) => small(*v).map(|v| (u128::from(v), u128::from(v))),
             Node::Bin(Op::Add, x, c) => {
                 let c = u128::from(small(self.cval(*c)?)?);
-                let (lo, hi) = self.span(*x)?;
+                let (lo, hi) = self.span(*x).filter(|s| s.1 < u128::MAX)?;
                 Some((lo + c, hi + c))
             }
             Node::ZExt(n, x) if 256 - n <= 64 => Some((0, (1u128 << (256 - n)) - 1)),
             _ => None,
         }
+    }
+
+    /// The bounds `conds` put on words by comparing them with constants.
+    fn bounds(&self, conds: &[T]) -> HashMap<T, (u128, u128)> {
+        let mut out: HashMap<T, (u128, u128)> = HashMap::new();
+        let mut put = |t: T, lo: u128, hi: u128| {
+            let b = out.entry(t).or_insert((0, u128::MAX));
+            *b = (b.0.max(lo), b.1.min(hi));
+        };
+        for &c in conds {
+            let (holds, inner) = match *self.node(c) {
+                Node::Not(x) => (false, x),
+                _ => (true, c),
+            };
+            let (op, x, y) = match *self.node(inner) {
+                Node::Bin(op @ (Op::Ult | Op::Eq), x, y) if self.width(x) == 256 => (op, x, y),
+                _ => continue,
+            };
+            let k = |t: T| {
+                let v = self.cval(t).filter(|v| v.bits() < 128)?;
+                Some(u128::from_be_bytes(v.to_be_bytes()[16..].try_into().ok()?))
+            };
+            match (op, holds, k(x), k(y)) {
+                (_, _, Some(_), Some(_)) => {}
+                (Op::Eq, true, Some(v), None) => put(y, v, v),
+                (Op::Eq, true, None, Some(v)) => put(x, v, v),
+                (Op::Eq, false, Some(0), None) => put(y, 1, u128::MAX),
+                (Op::Eq, false, None, Some(0)) => put(x, 1, u128::MAX),
+                (Op::Ult, true, None, Some(v)) if v > 0 => put(x, 0, v - 1),
+                (Op::Ult, true, Some(v), None) => put(y, v + 1, u128::MAX),
+                (Op::Ult, false, None, Some(v)) => put(x, v, u128::MAX),
+                (Op::Ult, false, Some(v), None) => put(y, 0, v),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// `conds` settled under themselves, as one question: each comparison that gives a bound
+    /// stays as it is, and a condition the others make true goes. Every condition of the
+    /// result holds wherever all of `conds` do, so when the result cannot hold, neither can
+    /// they.
+    pub(crate) fn settle_all(&mut self, conds: &[T]) -> Vec<T> {
+        let settled = self.settle(conds.to_vec(), conds);
+        let mut out = Vec::with_capacity(conds.len());
+        for (&c, s) in conds.iter().zip(settled) {
+            let inner = match *self.node(c) {
+                Node::Not(x) => x,
+                _ => c,
+            };
+            if self.cbool(s) != Some(true) {
+                out.push(s);
+            } else if matches!(self.node(inner), Node::Bin(Op::Ult | Op::Eq, ..)) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Narrows the bounds `settle` assumes of `t`.
+    fn assume(&mut self, t: T, lo: u128, hi: u128) {
+        let b = self.assumed.entry(t).or_insert((0, u128::MAX));
+        *b = (b.0.max(lo), b.1.min(hi));
+    }
+
+    /// Whether a word is small enough that adding a constant offset to it cannot wrap.
+    fn bounded(&self, x: T) -> bool {
+        self.span(x).is_some_and(|s| s.1 < u128::MAX)
+    }
+
+    /// A word as a base that cannot wrap and a small offset from it.
+    fn based(&self, t: T) -> Option<(T, i128)> {
+        let (Some(x), c) = self.base_offset(t) else {
+            return None;
+        };
+        let c = small(c)?;
+        self.bounded(x).then_some((x, i128::from(c)))
+    }
+
+    /// `t` as a base plus at least, or with `upper` at most, an offset, without wrapping:
+    /// its own base and constant, and for a sum of two words, either one's base and
+    /// constant plus the least, or the most, the other can be.
+    fn forms(&self, t: T, upper: bool) -> Vec<(T, i128)> {
+        let mut out: Vec<(T, i128)> = self.based(t).into_iter().collect();
+        let (Some(sum), c) = self.base_offset(t) else {
+            return out;
+        };
+        let (&Node::Bin(Op::Add, x, y), Some(c)) = (self.node(sum), small(c)) else {
+            return out;
+        };
+        for (p, q) in [(x, y), (y, x)] {
+            let (Some((b, k)), Some((lo, hi))) = (self.based(p), self.span(q)) else {
+                continue;
+            };
+            let v = if upper { hi } else { lo };
+            // Far enough under what an `i128` holds that sums and differences of offsets
+            // cannot overflow.
+            if let (true, Ok(v)) = (hi < 1 << 120, i128::try_from(v)) {
+                out.push((b, k + i128::from(c) + v));
+            }
+        }
+        out
+    }
+
+    /// The facts `x + d <= y` that `conds` give by comparing words with offsets from
+    /// different bases, as an array's end checked against the calldata's size.
+    fn relations(&self, conds: &[T]) -> HashMap<(T, T), i128> {
+        let mut out: HashMap<(T, T), i128> = HashMap::new();
+        for &c in conds {
+            let (holds, inner) = match *self.node(c) {
+                Node::Not(x) => (false, x),
+                _ => (true, c),
+            };
+            let Node::Bin(Op::Ult, a, b) = *self.node(inner) else {
+                continue;
+            };
+            if self.width(a) != 256 {
+                continue;
+            }
+            // `a < b` is `a + 1 <= b`; `not (a < b)` is `b <= a`.
+            let (lo, hi, e) = if holds { (a, b, 1) } else { (b, a, 0) };
+            for (x, cx) in self.forms(lo, false) {
+                for (y, cy) in self.forms(hi, true) {
+                    if x != y {
+                        let d = out.entry((x, y)).or_insert(i128::MIN);
+                        *d = (*d).max(cx + e - cy);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `a < b`, by the facts in `related`.
+    fn related_ult(&self, a: T, b: T) -> Option<bool> {
+        let holds = |this: &Arena, lo: T, hi: T, e: i128| {
+            this.forms(lo, true).iter().any(|&(x, cx)| {
+                this.forms(hi, false)
+                    .iter()
+                    .any(|&(y, cy)| this.related.get(&(x, y)).is_some_and(|&d| cx + e - cy <= d))
+            })
+        };
+        // `a + 1 <= b`, or `b <= a`.
+        if holds(self, a, b, 1) {
+            return Some(true);
+        }
+        if holds(self, b, a, 0) {
+            return Some(false);
+        }
+        None
+    }
+
+    /// `ts` rebuilt with each comparison that the bounds and relations `conds` give decide
+    /// replaced by its truth: the same values wherever `conds` hold. Memory and storage stay
+    /// as they are, but a read of them reads again past the writes the bounds put elsewhere.
+    pub(crate) fn settle(&mut self, ts: Vec<T>, conds: &[T]) -> Vec<T> {
+        self.assumed = self.bounds(conds);
+        // A list's length bounds its length in bytes.
+        let lengths: Vec<(T, (u128, u128))> = (self.assumed.iter())
+            .filter(|(_, b)| b.1 < 1 << 100)
+            .map(|(&t, &b)| (t, b))
+            .collect();
+        for (t, (lo, hi)) in lengths {
+            let five = self.num(256, 5);
+            let bytes = self.shl(t, five);
+            self.assume(bytes, lo << 5, hi << 5);
+        }
+        self.related = self.relations(conds);
+        // What `x + d <= y` says of each side's bounds.
+        let related: Vec<((T, T), i128)> = self.related.iter().map(|(&k, &d)| (k, d)).collect();
+        for ((x, y), d) in related {
+            let (Some(xs), Some(ys)) = (self.span(x), self.span(y)) else {
+                continue;
+            };
+            let lo = i128::try_from(xs.0).ok().and_then(|l| l.checked_add(d));
+            if let Some(lo) = lo.and_then(|l| u128::try_from(l).ok()) {
+                self.assume(y, lo, u128::MAX);
+            }
+            let hi = i128::try_from(ys.1).ok().and_then(|h| h.checked_sub(d));
+            if let Some(hi) = hi.and_then(|h| u128::try_from(h).ok()) {
+                self.assume(x, 0, hi);
+            }
+        }
+        let mut syms: HashSet<u32> = HashSet::new();
+        let keys: Vec<T> = (self.assumed.keys().copied())
+            .chain(self.related.keys().flat_map(|&(x, y)| [x, y]))
+            .collect();
+        for t in keys {
+            syms.extend(self.symbols(t).iter().copied());
+        }
+        let mut done = HashMap::new();
+        let mut keep = |a: &mut Arena, t: T| {
+            let unmoved = |a: &mut Arena, u: T| !a.symbols(u).iter().any(|s| syms.contains(s));
+            let keep = matches!(a.sort(t), Sort::Bytes | Sort::Words)
+                || a.has_forall(t)
+                || a.has_bound(t)
+                || unmoved(a, t);
+            keep.then_some(t)
+        };
+        let out = if syms.is_empty() {
+            ts
+        } else {
+            ts.into_iter()
+                .map(|t| self.rebuild(t, &mut keep, &mut done))
+                .collect()
+        };
+        self.assumed.clear();
+        self.related.clear();
+        out
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -276,7 +513,7 @@ impl Arena {
 
     /// The symbols a term is made of, sorted: each variable, each function, and the hash of
     /// each length, which the keccak facts tie together.
-    pub(crate) fn symbols(&mut self, t: T) -> std::rc::Rc<Vec<u32>> {
+    pub(crate) fn symbols(&mut self, t: T) -> std::sync::Arc<Vec<u32>> {
         if let Some(s) = self.symbols.get(&t) {
             return s.clone();
         }
@@ -292,8 +529,49 @@ impl Arena {
         }
         out.sort_unstable();
         out.dedup();
-        let out = std::rc::Rc::new(out);
+        let out = std::sync::Arc::new(out);
         self.symbols.insert(t, out.clone());
+        out
+    }
+
+    /// The hashes of unknown bytes in `t`.
+    fn hashes(&mut self, t: T) -> std::sync::Arc<Vec<T>> {
+        if let Some(h) = self.hashes.get(&t) {
+            return h.clone();
+        }
+        let mut out: Vec<T> = match self.node(t) {
+            Node::Keccak(..) if self.cval(t).is_none() => vec![t],
+            _ => Vec::new(),
+        };
+        for k in self.kids(t) {
+            let inner = self.hashes(k);
+            out.extend(inner.iter().copied());
+        }
+        out.sort_unstable();
+        out.dedup();
+        let out = std::sync::Arc::new(out);
+        self.hashes.insert(t, out.clone());
+        out
+    }
+
+    /// `conds` with the keccak assumptions about each two hashes they have. Those about a
+    /// hash they lack say nothing of them: its value is free to keep its assumptions.
+    pub(crate) fn with_pairs(&mut self, conds: &[T]) -> Vec<T> {
+        let mut have = HashSet::new();
+        for &c in conds {
+            have.extend(self.hashes(c).iter().copied());
+        }
+        // Before the last condition, which those who ask take as the new one.
+        let Some((&last, rest)) = conds.split_last() else {
+            return Vec::new();
+        };
+        let mut out = rest.to_vec();
+        for &(t, other, fact) in &self.pairs {
+            if have.contains(&t) && have.contains(&other) {
+                out.push(fact);
+            }
+        }
+        out.push(last);
         out
     }
 
@@ -1446,11 +1724,17 @@ impl Arena {
                 return self.bool(false);
             }
         }
+        if !self.related.is_empty() {
+            if let Some(r) = self.related_ult(a, b) {
+                return self.bool(r);
+            }
+        }
         // `x + c1 < x + c2`, where neither wraps.
         let (xa, ca) = self.base_offset(a);
         let (xb, cb) = self.base_offset(b);
         if let (Some(x), true) = (xa, xa == xb) {
-            if let (Some(ca), Some(cb), Some(_)) = (small(ca), small(cb), self.span(x)) {
+            let bounded = self.span(x).is_some_and(|s| s.1 < u128::MAX);
+            if let (Some(ca), Some(cb), true) = (small(ca), small(cb), bounded) {
                 return self.bool(ca < cb);
             }
         }
@@ -1705,13 +1989,13 @@ impl Arena {
                 continue;
             };
             let far = self.far(t, other);
-            if m == n {
+            let fact = if m == n {
                 let same = self.eq(x, y);
-                let fact = self.or(same, far);
-                self.facts.push(fact);
+                self.or(same, far)
             } else {
-                self.facts.push(far);
-            }
+                far
+            };
+            self.pairs.push((t, other, fact));
         }
         let origins: Vec<(Word, Vec<u8>)> =
             self.origins.iter().map(|(h, b)| (*h, b.clone())).collect();
@@ -2223,6 +2507,75 @@ mod tests {
         let shifted = a.lshr(x, s);
         assert_eq!(a.width(shifted), 256);
         assert!(matches!(a.node(shifted), Node::ZExt(224, _)));
+    }
+
+    #[test]
+    fn path_bounds_settle_comparisons() {
+        let mut a = Arena::new();
+        let cds = a.var("calldatasize", Sort::Bv(256));
+        a.keep_within(cds, 4, (1 << 32) - 1);
+        let off = a.var("offset", Sort::Bv(256));
+        let size = a.var("returnsize", Sort::Bv(256));
+        let num = |a: &mut Arena, v: u64| a.num(256, v);
+        let (k23, k24, k32) = (num(&mut a, 0x23), num(&mut a, 0x24), num(&mut a, 32));
+        let top = a.word(Word::from_u64(1).shl(64));
+        let end = a.add(off, k24);
+        let short = a.ult(cds, end);
+        let small_size = a.ult(size, k32);
+        let small_off = a.ult(off, top);
+        let conds = [a.not(short), a.not(small_size), small_off];
+        let last = a.add(off, k23);
+        let inside = a.ult(last, cds);
+        let past = a.ult(cds, last);
+        let k31 = num(&mut a, 31);
+        let returned = a.ult(k31, size);
+        let open = a.ult(k32, size);
+        let got = a.settle(vec![inside, past, returned, open], &conds);
+        let (t, f) = (a.bool(true), a.bool(false));
+        assert_eq!(got, vec![t, f, t, open]);
+        // Without the offset's bound, `offset + 0x24` may wrap: nothing follows.
+        let got = a.settle(vec![inside], &conds[..2]);
+        assert_eq!(got, vec![inside]);
+        // A list's length, read as bytes, bounds its length in bytes, and the calldata
+        // holding that many bytes past a fixed offset is longer than the offset.
+        let cd = a.var("calldata", Sort::Bytes);
+        let bytes: Vec<T> = (0..32)
+            .map(|k| {
+                let i = num(&mut a, 0xa4 + k);
+                a.select(cd, i)
+            })
+            .collect();
+        let len = a.concat(&bytes);
+        let five = num(&mut a, 5);
+        let len_bytes = a.shl(len, five);
+        let one = num(&mut a, 1);
+        let kc4 = num(&mut a, 0xc4);
+        let list_end = a.add(len_bytes, kc4);
+        let cut = a.ult(cds, list_end);
+        let list = [a.ult(len, top), a.ult(one, len), a.not(cut)];
+        let second = a.ult(k32, len_bytes);
+        let k103 = num(&mut a, 0x103);
+        let read = a.ult(k103, cds);
+        assert_eq!(a.settle(vec![second, read], &list), vec![t, t]);
+        // The second word of a list of at least two, past its length word at `offset + 4`.
+        let k4 = num(&mut a, 4);
+        let head = a.add(off, k4);
+        let body = a.add(head, len_bytes);
+        let tail = a.add(body, k32);
+        let cut = a.ult(cds, tail);
+        let two = [small_off, a.ult(len, top), a.ult(one, len), a.not(cut)];
+        let k63 = num(&mut a, 0x63);
+        let last_byte = a.add(off, k63);
+        let inside = a.ult(last_byte, cds);
+        assert_eq!(a.settle(vec![inside], &two), vec![t]);
+        // A write at `offset + 0x24` is past a read at 0x23, once the offset cannot wrap.
+        let mem = a.var("mem", Sort::Bytes);
+        let v = a.num(8, 7);
+        let stored = a.store(mem, end, v);
+        let read = a.select(stored, k23);
+        let under = a.select(mem, k23);
+        assert_ne!(read, under);
+        assert_eq!(a.settle(vec![read], &conds), vec![under]);
     }
 
     #[test]

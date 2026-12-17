@@ -155,6 +155,8 @@ enum First {
 
 struct InvHook<'a, 's> {
     setup: &'s Setup<'a>,
+    /// Where the run hands paths to forks of its machine.
+    split: Option<&'s mut dyn FnMut(&Machine, &mut Vec<Path>)>,
 }
 
 impl Hooks for InvHook<'_, '_> {
@@ -183,6 +185,12 @@ impl Hooks for InvHook<'_, '_> {
     ) -> Result<Vec<T>, String> {
         self.read_loop(m, id, at, entry, k)
     }
+
+    fn split(&mut self, m: &Machine, work: &mut Vec<Path>) {
+        if let Some(split) = self.split.as_mut() {
+            split(m, work);
+        }
+    }
 }
 
 pub(super) fn prove(
@@ -190,6 +198,17 @@ pub(super) fn prove(
     built: &Built,
     opts: &ProveOptions,
 ) -> Result<super::Report, Error> {
+    prove_with(specs, built, opts, false).map(|(report, _)| report)
+}
+
+/// `prove`, with forks of each run's machine at every chance when `always`; and each run's
+/// paths, as `ends` tells them apart, in the order its machines' points merge.
+fn prove_with(
+    specs: &Specs,
+    built: &Built,
+    opts: &ProveOptions,
+    always: bool,
+) -> Result<(super::Report, Vec<String>), Error> {
     let timeout = if opts.timeout == 0 { 30 } else { opts.timeout };
     let solver = Solver { timeout };
     let checked = &specs.checked;
@@ -241,10 +260,13 @@ pub(super) fn prove(
         if built.given { ", as given" } else { "" }
     );
     if invs.is_empty() && specs.funcs.is_empty() {
-        return Ok(super::Report {
-            head,
-            sections: Vec::new(),
-        });
+        return Ok((
+            super::Report {
+                head,
+                sections: Vec::new(),
+            },
+            Vec::new(),
+        ));
     }
     // The maps the specs add up.
     let mut exprs: Vec<&Expr> = invs.iter().map(|i| i.expr).collect();
@@ -338,19 +360,32 @@ pub(super) fn prove(
             _ => tasks.push((p, Calldata::Any)),
         }
     }
-    let results = parallel(&tasks, opts.jobs, |&(p, how)| {
-        one(&setup, &phases[p], p, how, &subjects)
+    let cores = cores(opts.jobs);
+    let results = parallel(&tasks, opts.jobs, |&(p, how), turn| {
+        let cx = Ctx {
+            setup: &setup,
+            phase: &phases[p],
+            p,
+            how,
+            subjects: &subjects,
+            cores,
+            always,
+        };
+        one(&cx, turn)
     });
+    let paths = results.iter().flat_map(|(_, ends)| ends.clone()).collect();
     let mut flagged: Vec<Option<Outcome>> = phases.iter().map(|_| None).collect();
     let mut unvouched: Vec<Option<String>> = phases.iter().map(|_| None).collect();
     let results: Vec<_> = tasks
         .iter()
         .zip(results)
-        .map(|(&(p, _), (invs, stored, rows, flag, looped, returned))| {
-            flagged[p] = Some(merge(flagged[p].take(), flag));
-            unvouched[p] = unvouched[p].take().or(returned);
-            (invs, stored, rows, looped)
-        })
+        .map(
+            |(&(p, _), ((invs, stored, rows, flag, looped, returned), _))| {
+                flagged[p] = Some(merge(flagged[p].take(), flag));
+                unvouched[p] = unvouched[p].take().or(returned);
+                (invs, stored, rows, looped)
+            },
+        )
         .collect();
     let mut invs: Vec<Vec<Option<Outcome>>> = phases
         .iter()
@@ -405,7 +440,7 @@ pub(super) fn prove(
         .enumerate()
         .flat_map(|(s, subject)| subject.bodies.iter().map(move |&c| (s, c)))
         .collect();
-    let proved = parallel(&bodies, opts.jobs, |&(s, c)| {
+    let proved = parallel(&bodies, opts.jobs, |&(s, c), _turn| {
         let code = match c {
             Body::Once(c) => internal::FuncCode::body(&built.funcs[c]),
             Body::Copy(c) => internal::FuncCode::copy(&built.inlines[c]),
@@ -519,7 +554,7 @@ pub(super) fn prove(
     if !loop_rows.is_empty() {
         sections.push(("loop invariants".to_string(), loop_rows));
     }
-    Ok(super::Report { head, sections })
+    Ok((super::Report { head, sections }, paths))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -538,10 +573,24 @@ type RunOutcomes = (
     Option<String>,
 );
 
+/// What a run's machines share: the phase it runs, the claims it answers for, and how many
+/// tasks may run at once.
+struct Ctx<'c, 'a> {
+    setup: &'c Setup<'a>,
+    phase: &'c Phase,
+    p: usize,
+    how: Calldata,
+    subjects: &'c [Subject<'a>],
+    cores: usize,
+    /// Fork at every chance, whether or not a turn is free: for tests.
+    always: bool,
+}
+
 /// One run of a phase: each invariant's outcome there, and the claims of the function specs
-/// it answers for.
-fn one(setup: &Setup, phase: &Phase, p: usize, how: Calldata, subjects: &[Subject]) -> RunOutcomes {
-    let mut run = match start(setup, phase, how) {
+/// it answers for; and its paths, as `ends` tells them apart.
+fn one(cx: &Ctx, turn: Turn) -> (RunOutcomes, Vec<String>) {
+    let (setup, phase) = (cx.setup, cx.phase);
+    let (run, path) = match start(setup, phase, cx.how) {
         Ok(run) => run,
         Err(why) => {
             let invs = setup
@@ -549,7 +598,7 @@ fn one(setup: &Setup, phase: &Phase, p: usize, how: Calldata, subjects: &[Subjec
                 .iter()
                 .map(|_| Outcome::Unknown(why.clone()))
                 .collect();
-            return (
+            let o = (
                 invs,
                 Outcome::Unknown(why.clone()),
                 Vec::new(),
@@ -557,51 +606,207 @@ fn one(setup: &Setup, phase: &Phase, p: usize, how: Calldata, subjects: &[Subjec
                 Vec::new(),
                 None,
             );
+            return (o, Vec::new());
         }
     };
     let began = std::time::Instant::now();
-    let explored = run.m.leaves.len();
-    let looped = loops::loop_claims(setup, &mut run, &phase.entry);
-    let stores = stores(setup, &mut run, phase);
-    let returned = if matches!(phase.entry, Entry::Deploy) {
-        deployed_code(
-            &mut run,
-            setup.built,
-            !setup.checked.immutable_values.is_empty(),
-        )
-    } else {
-        None
-    };
+    let mut asked = std::thread::scope(|scope| explore(cx, scope, run, path, Some(turn), true));
+    let ends: Vec<String> = asked.iter().flat_map(|a| a.ends.clone()).collect();
+    if std::env::var_os("LITHE_PROVE_DEBUG").is_some() {
+        let mut branches = ([0; 3], [0.0; 4]);
+        for a in &asked {
+            for k in 0..3 {
+                branches.0[k] += a.asked[k];
+            }
+            for k in 0..4 {
+                branches.1[k] += a.spent[k];
+            }
+        }
+        eprintln!(
+            "run {} {:?}: {} paths, {} commits, claims {:.1}s, branches asked {:?} in {:.1?}s, {} machines",
+            phase.label,
+            cx.how,
+            ends.len(),
+            asked.iter().map(|a| a.commits).sum::<usize>(),
+            began.elapsed().as_secs_f64() - asked[0].explored,
+            branches.0,
+            branches.1,
+            asked.len()
+        );
+    }
+    let assumed = phase.assume;
+    let (looped, unproved) = loops::loop_rows(
+        setup,
+        asked
+            .iter_mut()
+            .flat_map(|a| std::mem::take(&mut a.loops))
+            .collect(),
+    );
+    let cut = asked.iter().find_map(|a| a.cut.clone());
+    let returned = asked.iter().find_map(|a| a.returned.clone());
+    let stored = stores_outcome(
+        asked
+            .iter_mut()
+            .flat_map(|a| std::mem::take(&mut a.stores))
+            .collect(),
+        &cut,
+        assumed,
+        &unproved,
+    );
     let mut invs = Vec::new();
-    for inv in &setup.invs {
-        let mut outcome = invariant(setup, &mut run, phase, inv);
+    for i in 0..setup.invs.len() {
+        let said = joined(asked.iter_mut().map(|a| std::mem::take(&mut a.invs[i])));
+        let mut outcome = invariant_outcome(said, &cut, assumed, &unproved);
         if let (Some(why), Outcome::Proved | Outcome::Unchanged) = (&returned, &outcome) {
             outcome = Outcome::Unknown(why.clone());
         }
         invs.push(outcome);
     }
     let mut rows = Vec::new();
-    for (s, subject) in subjects.iter().enumerate() {
-        if subject.phase == Some(p) && subject.blocked.is_none() {
-            rows.push((s, claims(setup, &mut run, phase, subject, how)));
-        }
+    for j in 0..asked[0].rows.len() {
+        let s = asked[0].rows[j].0;
+        let each = asked
+            .iter_mut()
+            .map(|a| std::mem::replace(&mut a.rows[j].1, Rows::Each(Vec::new())))
+            .collect();
+        rows.push((s, claim_rows(each, &unproved)));
     }
+    let flag = if setup.flag {
+        let said = joined(asked.iter_mut().map(|a| std::mem::take(&mut a.flag)));
+        flag_outcome(said, &cut, assumed, &unproved)
+    } else {
+        Outcome::Proved
+    };
+    ((invs, stored, rows, flag, looped, returned), ends)
+}
+
+/// What one machine of a run asked of the claims, at the points its paths reached.
+struct Asked {
+    loops: Vec<loops::LoopSaid>,
+    stores: Vec<Said>,
+    cut: Option<String>,
+    returned: Option<String>,
+    invs: Vec<Vec<(u8, Said)>>,
+    flag: Vec<(u8, Said)>,
+    rows: Vec<(usize, Rows)>,
+    /// Each path's end, as `ends` tells them apart.
+    ends: Vec<String>,
+    commits: usize,
+    /// Seconds the machine took to run its paths.
+    explored: f64,
+    asked: [usize; 3],
+    spent: [f64; 4],
+}
+
+/// Runs every path from `path` on `run`'s machine and asks the claims at the points they
+/// reach, while forks of the machine take some of its paths and do the same elsewhere: what
+/// each machine asked, in the order one machine running every path would reach them. The
+/// first path still to run is the one the machine would reach last, so a fork's points
+/// come after every point of its parent's, and a later fork's before an earlier one's.
+fn explore<'scope, 'env>(
+    cx: &'env Ctx<'env, 'env>,
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    mut run: Run,
+    path: Path,
+    turn: Option<Turn>,
+    root: bool,
+) -> Vec<Asked> {
+    let began = std::time::Instant::now();
+    let mut forks = Vec::new();
+    {
+        let rest = (&run.params, &run.pre, &run.old, run.transient, run.assumed);
+        let mut split = |m: &Machine, work: &mut Vec<Path>| {
+            let turn = if cx.always {
+                None
+            } else {
+                match Turn::try_take(cx.cores) {
+                    Some(turn) => Some(turn),
+                    None => return,
+                }
+            };
+            let Some(m) = m.fork() else { return };
+            let fork = Run {
+                m,
+                params: rest.0.clone(),
+                pre: rest.1.clone(),
+                old: rest.2.clone(),
+                transient: rest.3,
+                assumed: rest.4,
+            };
+            let path = work.remove(0);
+            forks.push(scope.spawn(move || explore(cx, scope, fork, path, turn, false)));
+        };
+        let mut hook = InvHook {
+            setup: cx.setup,
+            split: Some(&mut split),
+        };
+        run.m.run(path, &mut hook);
+    }
+    let explored = began.elapsed().as_secs_f64();
     if std::env::var_os("LITHE_PROVE_DEBUG").is_some() {
         eprintln!(
-            "run {} {how:?}: {explored} paths, {} commits, claims {:.1}s, branches asked {:?} in {:.1?}s",
-            phase.label,
-            run.m.commits.len(),
-            began.elapsed().as_secs_f64(),
+            "{}explored {} {:?} in {explored:.1}s, branches asked {:?} in {:.1?}s",
+            if root { "" } else { "fork " },
+            cx.phase.label,
+            cx.how,
             run.m.asked,
             run.m.spent
         );
     }
-    let flag = if setup.flag {
-        flag_outcome(setup, &mut run, phase)
+    let mut out = vec![asked(cx, &mut run)];
+    out[0].explored = explored;
+    drop(run);
+    drop(turn);
+    for fork in forks.into_iter().rev() {
+        match fork.join() {
+            Ok(asked) => out.extend(asked),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+    out
+}
+
+/// What one machine of a run asks of every claim, at the points its paths reached.
+fn asked(cx: &Ctx, run: &mut Run) -> Asked {
+    let (setup, phase) = (cx.setup, cx.phase);
+    let loops = loops::loop_claims(setup, run, &phase.entry);
+    let cut = first_cut(&run.m);
+    let stores = stores(setup, run, phase);
+    let returned = if matches!(phase.entry, Entry::Deploy) {
+        deployed_code(run, setup.built, !setup.checked.immutable_values.is_empty())
     } else {
-        Outcome::Proved
+        None
     };
-    (invs, stores, rows, flag, looped, returned)
+    let invs = setup
+        .invs
+        .iter()
+        .map(|inv| invariant(setup, run, phase, inv))
+        .collect();
+    let mut rows = Vec::new();
+    for (s, subject) in cx.subjects.iter().enumerate() {
+        if subject.phase == Some(cx.p) && subject.blocked.is_none() {
+            rows.push((s, claims(setup, run, phase, subject, cx.how)));
+        }
+    }
+    let flag = if setup.flag {
+        flag_said(setup, run, phase)
+    } else {
+        Vec::new()
+    };
+    Asked {
+        loops,
+        stores,
+        cut,
+        returned,
+        invs,
+        flag,
+        rows,
+        ends: ends(&run.m),
+        commits: run.m.commits.len(),
+        explored: 0.0,
+        asked: run.m.asked,
+        spent: run.m.spent,
+    }
 }
 
 /// The hook flag, at `~0` in transient storage, is clear in a state.
@@ -612,71 +817,72 @@ fn flag_clear(m: &mut Machine, view: &View) -> T {
     m.a.eq(flag, zero)
 }
 
-/// Whether the hook flag is clear at each commit and end of a run.
-fn flag_outcome(setup: &Setup, run: &mut Run, phase: &Phase) -> Outcome {
+/// What each commit and end of a run says of the hook flag being clear there.
+fn flag_said(setup: &Setup, run: &mut Run, phase: &Phase) -> Vec<(u8, Said)> {
     let m = &mut run.m;
-    let mut points: Vec<(Vec<T>, View, Vec<String>)> = Vec::new();
-    for c in &m.commits {
-        points.push((c.cond.clone(), c.view.clone(), c.approx.clone()));
-    }
-    for leaf in &m.leaves {
-        if matches!(leaf.end, End::Stop | End::Return(_)) {
-            points.push((leaf.cond.clone(), leaf.view.clone(), leaf.approx.clone()));
-        }
-    }
-    if let Some(why) = m.leaves.iter().find_map(|leaf| match &leaf.end {
-        End::Cut(why) => Some(why.clone()),
-        _ => None,
-    }) {
-        return Outcome::Unknown(why);
+    // A cut path leaves the flag unknown, whatever the others say.
+    if first_cut(m).is_some() {
+        return Vec::new();
     }
     let before = flag_clear(m, &run.pre);
-    let mut changed = false;
-    for (cond, view, approx) in points {
+    let mut out = Vec::new();
+    for (kind, cond, view, approx) in points(m) {
         let clear = flag_clear(m, &view);
         if run.assumed && clear == before {
+            out.push((kind, Said::Skip));
             continue;
         }
-        changed = true;
         let mut q = cond;
         q.push(m.a.not(clear));
         let w = Watch {
             calldata: calldata_watch(m, &phase.entry, run.params.heads),
             ..Watch::default()
         };
-        match ask(setup, m, &q, &w, &approx, false) {
+        let said = ask(setup, m, &q, &w, &approx, false);
+        let stop = matches!(&said, Said::Is(o) if !matches!(o, Outcome::Proved));
+        out.push((kind, said));
+        if stop {
+            break;
+        }
+    }
+    out
+}
+
+/// Whether the hook flag is clear at each commit and end of a run.
+fn flag_outcome(
+    said: Vec<Said>,
+    cut: &Option<String>,
+    assumed: bool,
+    unproved: &[String],
+) -> Outcome {
+    if let Some(why) = cut {
+        return Outcome::Unknown(why.clone());
+    }
+    let mut changed = false;
+    for s in said {
+        if matches!(s, Said::Skip) {
+            continue;
+        }
+        changed = true;
+        match s.outcome(unproved) {
             Outcome::Proved => {}
             other => return other,
         }
     }
-    if run.assumed && !changed {
+    if assumed && !changed {
         Outcome::Unchanged
     } else {
         Outcome::Proved
     }
 }
 
-/// Whether every store of a run keeps its word's types.
-fn stores(setup: &Setup, run: &mut Run, phase: &Phase) -> Outcome {
+/// What each store of a run says of keeping its word's types, up to the first that fails.
+fn stores(setup: &Setup, run: &mut Run, phase: &Phase) -> Vec<Said> {
     let m = &mut run.m;
-    let obligations = std::mem::take(&mut m.stores);
-    if obligations.is_empty() {
-        if let Some(why) = m.leaves.iter().find_map(|l| match &l.end {
-            End::Cut(why) => Some(why.clone()),
-            _ => None,
-        }) {
-            return Outcome::Unknown(why);
-        }
-        return if run.assumed {
-            Outcome::Unchanged
-        } else {
-            Outcome::Proved
-        };
-    }
-    let mut worst = Outcome::Proved;
-    for (cond, held, approx) in obligations {
-        let o = match held {
-            Err(why) => Outcome::Unknown(why),
+    let mut out = Vec::new();
+    for (cond, held, approx) in std::mem::take(&mut m.stores) {
+        let said = match held {
+            Err(why) => Said::Is(Outcome::Unknown(why)),
             Ok(t) => {
                 let mut q = cond;
                 q.push(m.a.not(t));
@@ -690,6 +896,74 @@ fn stores(setup: &Setup, run: &mut Run, phase: &Phase) -> Outcome {
                 ask(setup, m, &q, &w, &approx, false)
             }
         };
+        let stop = said.stops();
+        out.push(said);
+        if stop {
+            break;
+        }
+    }
+    out
+}
+
+/// Whether every store of a run keeps its word's types.
+fn stores_outcome(
+    said: Vec<Said>,
+    cut: &Option<String>,
+    assumed: bool,
+    unproved: &[String],
+) -> Outcome {
+    if said.is_empty() {
+        return match cut {
+            Some(why) => Outcome::Unknown(why.clone()),
+            None if assumed => Outcome::Unchanged,
+            None => Outcome::Proved,
+        };
+    }
+    let worst = worst(said, unproved);
+    match cut {
+        Some(why) if rank(&worst) < 1 => Outcome::Unknown(why.clone()),
+        _ => worst,
+    }
+}
+
+/// What a point of a run says of a claim, before the loops it passed are known to be
+/// proved: the points of a run may be asked on several machines, whose loop claims all
+/// count.
+#[derive(Clone)]
+enum Said {
+    /// The claim reads the same there as where the run starts.
+    Skip,
+    Is(Outcome),
+    /// Proved, unless a loop the path passed, by these notes, is not.
+    Through(Vec<String>),
+    /// The claim cannot be read there: unknown, and no point after counts.
+    Unread(String),
+}
+
+impl Said {
+    fn outcome(self, unproved: &[String]) -> Outcome {
+        match self {
+            Said::Skip => Outcome::Proved,
+            Said::Is(o) => o,
+            Said::Through(notes) => match notes.iter().find(|n| unproved.contains(n)) {
+                Some(n) => Outcome::Unknown(loops::relies(n)),
+                None => Outcome::Proved,
+            },
+            Said::Unread(why) => Outcome::Unknown(why),
+        }
+    }
+
+    /// A counterexample, or worse: no later point changes the claim's outcome.
+    fn stops(&self) -> bool {
+        matches!(self, Said::Is(o) if rank(o) >= 2)
+    }
+}
+
+/// The first worst outcome of `said`, up to the first counterexample.
+fn worst(said: Vec<Said>, unproved: &[String]) -> Outcome {
+    let mut worst = Outcome::Proved;
+    for s in said {
+        let o = s.outcome(unproved);
         if rank(&o) > rank(&worst) {
             worst = o;
         }
@@ -697,25 +971,37 @@ fn stores(setup: &Setup, run: &mut Run, phase: &Phase) -> Outcome {
             break;
         }
     }
-    if let Some(why) = m.leaves.iter().find_map(|l| match &l.end {
-        End::Cut(why) => Some(why.clone()),
-        _ => None,
-    }) {
-        if rank(&worst) < 1 {
-            worst = Outcome::Unknown(why);
-        }
-    }
     worst
 }
 
-/// `f` of each task, on `jobs` threads, or as many as the machine has when zero, in the
-/// tasks' order. Proofs running at once in one process, as tests do, share the threads.
-fn parallel<I: Sync, O: Send>(tasks: &[I], jobs: usize, f: impl Fn(&I) -> O + Sync) -> Vec<O> {
-    let cores = match jobs {
+/// The points of a run's machines, in the order one machine running every path would
+/// take them: every commit before every end, and the machines' points in their order.
+fn joined(lists: impl IntoIterator<Item = Vec<(u8, Said)>>) -> Vec<Said> {
+    let mut all: Vec<(u8, Said)> = lists.into_iter().flatten().collect();
+    all.sort_by_key(|(kind, _)| *kind);
+    all.into_iter().map(|(_, s)| s).collect()
+}
+
+/// How many tasks run at once for `jobs`: as many as the machine has cores when zero.
+fn cores(jobs: usize) -> usize {
+    match jobs {
         0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
         n => n,
-    };
+    }
+}
+
+/// `f` of each task, with its turn, on `jobs` threads, or as many as the machine has when
+/// zero, in the tasks' order. Proofs running at once in one process, as tests do, share the
+/// turns.
+fn parallel<I: Sync, O: Send>(
+    tasks: &[I],
+    jobs: usize,
+    f: impl Fn(&I, Turn) -> O + Sync,
+) -> Vec<O> {
+    let cores = cores(jobs);
     let threads = cores.min(tasks.len().max(1));
+    // Every task waits for its turn from now, ahead of any fork.
+    RUNNING.0.lock().unwrap_or_else(|e| e.into_inner()).1 += tasks.len();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out: Vec<std::sync::Mutex<Option<O>>> =
         tasks.iter().map(|_| std::sync::Mutex::new(None)).collect();
@@ -724,10 +1010,7 @@ fn parallel<I: Sync, O: Send>(tasks: &[I], jobs: usize, f: impl Fn(&I) -> O + Sy
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(task) = tasks.get(i) else { break };
-                let o = {
-                    let _turn = Turn::take(cores);
-                    f(task)
-                };
+                let o = f(task, Turn::take(cores));
                 if let Ok(mut slot) = out[i].lock() {
                     *slot = Some(o);
                 }
@@ -739,29 +1022,43 @@ fn parallel<I: Sync, O: Send>(tasks: &[I], jobs: usize, f: impl Fn(&I) -> O + Sy
         .collect()
 }
 
-/// One of the tasks running at once in the process, until dropped.
+/// One of the tasks running at once in the process, a run or a fork of one, until dropped.
 struct Turn;
 
-static RUNNING: (std::sync::Mutex<usize>, std::sync::Condvar) =
-    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+/// How many tasks are running, and how many have yet to take a turn.
+static RUNNING: (std::sync::Mutex<(usize, usize)>, std::sync::Condvar) =
+    (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
 impl Turn {
+    /// A waiting task's turn, once one is free.
     fn take(most: usize) -> Turn {
         let (lock, freed) = &RUNNING;
-        let mut running = freed
-            .wait_while(lock.lock().unwrap_or_else(|e| e.into_inner()), |n| {
-                *n >= most
-            })
+        let mut state = freed
+            .wait_while(
+                lock.lock().unwrap_or_else(|e| e.into_inner()),
+                |(running, _)| *running >= most,
+            )
             .unwrap_or_else(|e| e.into_inner());
-        *running += 1;
+        state.1 -= 1;
+        state.0 += 1;
         Turn
+    }
+
+    /// A turn for a fork, if one is free and no task waits for it.
+    fn try_take(most: usize) -> Option<Turn> {
+        let mut state = RUNNING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 >= most || state.1 > 0 {
+            return None;
+        }
+        state.0 += 1;
+        Some(Turn)
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
         let (lock, freed) = &RUNNING;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).0 -= 1;
         freed.notify_one();
     }
 }
@@ -1209,8 +1506,8 @@ fn bind_facets(built: &Built) -> Result<Vec<(Word, Vec<u8>)>, String> {
     Ok(out)
 }
 
-/// Starts a run of a phase, from calldata of one kind, and runs every path.
-fn start(setup: &Setup, phase: &Phase, how: Calldata) -> Result<Run, String> {
+/// Starts a run of a phase, from calldata of one kind: the run, and the path it starts with.
+fn start(setup: &Setup, phase: &Phase, how: Calldata) -> Result<(Run, Path), String> {
     let entry = &phase.entry;
     let mut a = Arena::new();
     for f in &setup.fixed {
@@ -1528,31 +1825,20 @@ fn start(setup: &Setup, phase: &Phase, how: Calldata) -> Result<Run, String> {
     };
     let assumed = phase.assume;
     if assumed {
-        let mut hook = InvHook { setup };
+        let mut hook = InvHook { setup, split: None };
         let holds = hook.holds(&mut m, &pre);
         cond.extend(holds);
     }
     let path = m.path(now.clone(), cond);
-    let mut hook = InvHook { setup };
-    let began = std::time::Instant::now();
-    m.run(path, &mut hook);
-    if std::env::var_os("LITHE_PROVE_DEBUG").is_some() {
-        eprintln!(
-            "explored {} {how:?} in {:.1}s, branches asked {:?} in {:.1?}s",
-            phase.label,
-            began.elapsed().as_secs_f64(),
-            m.asked,
-            m.spent
-        );
-    }
-    Ok(Run {
+    let run = Run {
         m,
         params,
         pre,
         old: now,
         transient,
         assumed,
-    })
+    };
+    Ok((run, path))
 }
 
 /// Why the creation code's runs prove nothing about the runtime, if they do not: a path
@@ -1631,7 +1917,7 @@ fn ask(
     watch: &Watch,
     approx: &[String],
     quantified: bool,
-) -> Outcome {
+) -> Said {
     // A path that read calldata where the parameters' words may be asks with the words in
     // their bytes, and is exact there.
     let mut conds = conds.to_vec();
@@ -1721,11 +2007,9 @@ fn ask(
             began.elapsed().as_secs_f64()
         );
     }
-    match answer {
-        Reply::Unsat => match approx.iter().find(|n| m.unproved.contains(n)) {
-            Some(n) => Outcome::Unknown(loops::relies(n)),
-            None => Outcome::Proved,
-        },
+    Said::Is(match answer {
+        Reply::Unsat if approx.is_empty() => Outcome::Proved,
+        Reply::Unsat => return Said::Through(approx.to_vec()),
         Reply::Unknown(why) => Outcome::Unknown(why),
         Reply::Sat(values) => {
             let mut at = 0;
@@ -1801,7 +2085,7 @@ fn ask(
                 Outcome::Unsure(out, notes)
             }
         }
-    }
+    })
 }
 
 /// `t` is below `2^16`, or a small negative number when its width is wide.
@@ -1913,7 +2197,7 @@ fn revert_name(checked: &Checked, head: Option<&[u8]>, len: Option<u64>) -> Stri
 }
 
 /// An invariant's outcome in one phase: it holds at every commit and at every end.
-fn invariant(setup: &Setup, run: &mut Run, phase: &Phase, inv: &Inv) -> Outcome {
+fn invariant(setup: &Setup, run: &mut Run, phase: &Phase, inv: &Inv) -> Vec<(u8, Said)> {
     let m = &mut run.m;
     let mut pre_reads = Vec::new();
     let pre_term = if run.assumed {
@@ -1924,37 +2208,26 @@ fn invariant(setup: &Setup, run: &mut Run, phase: &Phase, inv: &Inv) -> Outcome 
                 pre_reads = r.reads.take().unwrap_or_default();
                 Some(t)
             }
-            Err(why) => return Outcome::Unknown(why),
+            Err(why) => return vec![(0, Said::Unread(why))],
         }
     } else {
         None
     };
-    let mut points: Vec<(Vec<T>, View, Vec<String>)> = Vec::new();
-    for c in &m.commits {
-        points.push((c.cond.clone(), c.view.clone(), c.approx.clone()));
-    }
-    for leaf in &m.leaves {
-        if matches!(leaf.end, End::Stop | End::Return(_)) {
-            points.push((leaf.cond.clone(), leaf.view.clone(), leaf.approx.clone()));
-        }
-    }
-    let cut = m.leaves.iter().find_map(|leaf| match &leaf.end {
-        End::Cut(why) => Some(why.clone()),
-        _ => None,
-    });
-    let mut unknown = None;
-    let mut changed = false;
-    for (cond, view, approx) in points {
+    let mut out = Vec::new();
+    for (kind, cond, view, approx) in points(m) {
         let mut r = Reader::new(setup.checked, setup.layout, &setup.totals, view);
         r.reads = Some(Vec::new());
         let post = match r.boolean(m, inv.expr) {
             Ok(t) => t,
-            Err(why) => return Outcome::Unknown(why),
+            Err(why) => {
+                out.push((kind, Said::Unread(why)));
+                break;
+            }
         };
         if Some(post) == pre_term {
+            out.push((kind, Said::Skip));
             continue;
         }
-        changed = true;
         let mut q = cond;
         q.push(m.a.not(post));
         let mut watch = Watch {
@@ -1976,24 +2249,93 @@ fn invariant(setup: &Setup, run: &mut Run, phase: &Phase, inv: &Inv) -> Outcome 
         for (label, t, how) in r.reads.take().unwrap_or_default() {
             watch.shown.push((format!("{label} after"), t, how));
         }
-        match ask(setup, m, &q, &watch, &approx, r.quantified) {
-            Outcome::Proved => {}
-            Outcome::Unknown(why) => {
-                unknown.get_or_insert(why);
+        let said = ask(setup, m, &q, &watch, &approx, r.quantified);
+        let stop = said.stops();
+        out.push((kind, said));
+        if stop {
+            break;
+        }
+    }
+    out
+}
+
+/// An invariant's outcome in a run, from what its points said.
+fn invariant_outcome(
+    said: Vec<Said>,
+    cut: &Option<String>,
+    assumed: bool,
+    unproved: &[String],
+) -> Outcome {
+    let mut unknown = None;
+    let mut changed = false;
+    for s in said {
+        match s {
+            Said::Skip => continue,
+            Said::Unread(why) => return Outcome::Unknown(why),
+            s => {
+                changed = true;
+                match s.outcome(unproved) {
+                    Outcome::Proved => {}
+                    Outcome::Unknown(why) => {
+                        unknown.get_or_insert(why);
+                    }
+                    failed => return failed,
+                }
             }
-            failed => return failed,
         }
     }
     if let Some(why) = cut {
-        return Outcome::Unknown(why);
+        return Outcome::Unknown(why.clone());
     }
     if let Some(why) = unknown {
         return Outcome::Unknown(why);
     }
-    if !changed && run.assumed {
+    if !changed && assumed {
         return Outcome::Unchanged;
     }
     Outcome::Proved
+}
+
+/// The states a run commits and ends in, where other code sees the contract: each a commit,
+/// `0`, or an end, `1`, its path's conditions, and its notes.
+fn points(m: &Machine) -> Vec<(u8, Vec<T>, View, Vec<String>)> {
+    let mut points = Vec::new();
+    for c in &m.commits {
+        points.push((0, c.cond.clone(), c.view.clone(), c.approx.clone()));
+    }
+    for leaf in &m.leaves {
+        if matches!(leaf.end, End::Stop | End::Return(_)) {
+            points.push((1, leaf.cond.clone(), leaf.view.clone(), leaf.approx.clone()));
+        }
+    }
+    points
+}
+
+/// How each path of a machine ended, and on how many conditions: enough to tell a run's
+/// paths apart, and to see them in the order they merge.
+fn ends(m: &Machine) -> Vec<String> {
+    m.leaves
+        .iter()
+        .map(|leaf| {
+            let end = match &leaf.end {
+                End::Stop => "stop",
+                End::Return(_) => "return",
+                End::Revert(_) => "revert",
+                End::Halt => "halt",
+                End::Cut(_) => "cut",
+                End::Handed => "handed",
+            };
+            format!("{end} on {} conditions", leaf.cond.len())
+        })
+        .collect()
+}
+
+/// Why the first path of a machine the prover cut is unknown, if one is.
+fn first_cut(m: &Machine) -> Option<String> {
+    m.leaves.iter().find_map(|leaf| match &leaf.end {
+        End::Cut(why) => Some(why.clone()),
+        _ => None,
+    })
 }
 
 /// A guard's claims: each clause, as each route through the guard proves it.
@@ -2361,7 +2703,7 @@ fn forwards(checked: &Checked, g: usize, f: usize) -> bool {
 
 /// The parameters of a phase's call, as its calldata gives them, and what well-formed
 /// calldata for it is.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Params {
     values: Vec<(String, usize, Option<SVal>)>,
     heads: u64,
@@ -2768,18 +3110,18 @@ fn fresh(checked: &Checked, m: &mut Machine, ty: usize) -> Option<SVal> {
     })
 }
 
-/// The first phase of each path of a run: how it ended, and in what state.
-fn firsts(m: &Machine) -> Vec<First> {
+/// The first phase of each path of a run: how it ended, at a commit, `0`, or at the
+/// path's end, `1`, and in what state.
+fn firsts(m: &Machine) -> Vec<(u8, First)> {
     let mut out = Vec::new();
     for c in m.commits.iter().filter(|c| c.first) {
-        out.push(First::Success(
-            c.cond.clone(),
-            c.view.clone(),
-            c.approx.clone(),
+        out.push((
+            0,
+            First::Success(c.cond.clone(), c.view.clone(), c.approx.clone()),
         ));
     }
     for leaf in m.leaves.iter().filter(|l| l.first.is_none()) {
-        out.push(match &leaf.end {
+        let first = match &leaf.end {
             End::Stop | End::Return(_) => {
                 First::Success(leaf.cond.clone(), leaf.view.clone(), leaf.approx.clone())
             }
@@ -2800,7 +3142,8 @@ fn firsts(m: &Machine) -> Vec<First> {
                 leaf.cond.clone(),
                 "the upgrade hands the contract on before it commits".to_string(),
             ),
-        });
+        };
+        out.push((1, first));
     }
     out
 }
@@ -2815,13 +3158,46 @@ struct Clause {
     quantified: bool,
 }
 
-fn claims(
-    setup: &Setup,
-    run: &mut Run,
-    phase: &Phase,
-    subject: &Subject,
-    how: Calldata,
-) -> Vec<(String, Outcome)> {
+/// What a run's points say of a function spec's claims: each claim's points, or the first
+/// point where a clause cannot be read, which leaves every claim unknown.
+enum Rows {
+    Each(Vec<(String, Vec<(u8, Said)>)>),
+    Unread(u8, String, String),
+}
+
+/// A function spec's claims in a run, from what its machines' points said.
+fn claim_rows(rows: Vec<Rows>, unproved: &[String]) -> Vec<(String, Outcome)> {
+    for kind in 0..2 {
+        for r in &rows {
+            if let Rows::Unread(k, label, why) = r {
+                if *k == kind {
+                    return vec![(label.clone(), Outcome::Unknown(why.clone()))];
+                }
+            }
+        }
+    }
+    let mut each: Vec<(String, Vec<Vec<(u8, Said)>>)> = Vec::new();
+    for r in rows {
+        let Rows::Each(r) = r else { continue };
+        if each.is_empty() {
+            each = r.into_iter().map(|(label, s)| (label, vec![s])).collect();
+        } else {
+            for ((_, lists), (_, s)) in each.iter_mut().zip(r) {
+                lists.push(s);
+            }
+        }
+    }
+    each.into_iter()
+        .map(|(label, lists)| (label, worst(joined(lists), unproved)))
+        .collect()
+}
+
+/// A claim's points have come to a counterexample: no later one changes its outcome.
+fn stopped(said: &[(u8, Said)]) -> bool {
+    said.last().is_some_and(|(_, s)| s.stops())
+}
+
+fn claims(setup: &Setup, run: &mut Run, phase: &Phase, subject: &Subject, how: Calldata) -> Rows {
     let checked = setup.checked;
     let m = &mut run.m;
     let params = &run.params;
@@ -2906,9 +3282,9 @@ fn claims(
     // The clauses as the state before the call decides them, for the revert claims.
     let base = match evaluate(m, &run.old) {
         Ok(c) => c,
-        Err((label, why)) => return vec![(label, Outcome::Unknown(why))],
+        Err((label, why)) => return Rows::Unread(0, label, why),
     };
-    let mut rows: Vec<(String, Outcome)> = Vec::new();
+    let mut rows: Vec<(String, Vec<(u8, Said)>)> = Vec::new();
     let heads = params.heads;
     let watch_base = |m: &mut Machine| {
         let mut w = Watch {
@@ -2936,41 +3312,38 @@ fn claims(
         w
     };
     // Ensures: in each path whose first phase succeeds, in the state it commits.
-    let mut ensures: Vec<(String, Outcome)> = base
+    let mut ensures: Vec<(String, Vec<(u8, Said)>)> = base
         .iter()
         .filter(|c| matches!(c.kind, ClauseKind::Ensures))
-        .map(|c| (c.label.clone(), Outcome::Proved))
+        .map(|c| (c.label.clone(), Vec::new()))
         .collect();
-    for first in &firsts {
+    for (kind, first) in &firsts {
+        let kind = *kind;
         match first {
             First::Success(cond, view, approx) => {
                 let clauses = match evaluate(m, view) {
                     Ok(c) => c,
-                    Err((label, why)) => return vec![(label, Outcome::Unknown(why))],
+                    Err((label, why)) => return Rows::Unread(kind, label, why),
                 };
                 for (row, c) in ensures.iter_mut().zip(
                     clauses
                         .iter()
                         .filter(|c| matches!(c.kind, ClauseKind::Ensures)),
                 ) {
-                    if rank(&row.1) >= 2 {
+                    if stopped(&row.1) {
                         continue;
                     }
                     let mut q = cond.clone();
                     q.push(m.a.not(c.term));
                     let mut w = watch_base(m);
                     w.shown.extend(c.reads.iter().cloned());
-                    let o = ask(setup, m, &q, &w, approx, c.quantified);
-                    if rank(&o) > rank(&row.1) {
-                        row.1 = o;
-                    }
+                    row.1
+                        .push((kind, ask(setup, m, &q, &w, approx, c.quantified)));
                 }
             }
             First::Cut(_, why) => {
-                for row in ensures.iter_mut() {
-                    if rank(&row.1) < 1 {
-                        row.1 = Outcome::Unknown(why.clone());
-                    }
+                for row in ensures.iter_mut().filter(|row| !stopped(&row.1)) {
+                    row.1.push((kind, Said::Is(Outcome::Unknown(why.clone()))));
                 }
             }
             First::Revert(..) => {}
@@ -3010,15 +3383,17 @@ fn claims(
         }
     };
     // `raises E when c`: when `c` holds, the call reverts. `panics when c`: it panics.
+    let unknown = |why: &str| vec![(0, Said::Is(Outcome::Unknown(why.to_string())))];
     for c in &conds {
         if let Some(why) = &revert_claims_blocked {
-            rows.push((c.label.clone(), Outcome::Unknown(why.clone())));
+            rows.push((c.label.clone(), unknown(why)));
             continue;
         }
         let panics = matches!(c.kind, ClauseKind::Panics);
-        let mut outcome = Outcome::Proved;
-        for first in &firsts {
-            if rank(&outcome) >= 2 {
+        let mut said = Vec::new();
+        for (kind, first) in &firsts {
+            let kind = *kind;
+            if stopped(&said) {
                 break;
             }
             let (cond, wrong, approx, data) = match first {
@@ -3032,8 +3407,8 @@ fn claims(
                     let mut q = cond.clone();
                     q.extend(call.iter().copied());
                     q.push(c.term);
-                    if !matches!(m.check(&q, &[]), Reply::Unsat) && rank(&outcome) < 1 {
-                        outcome = Outcome::Unknown(why.clone());
+                    if !matches!(m.check(&q, &[]), Reply::Unsat) {
+                        said.push((kind, Said::Is(Outcome::Unknown(why.clone()))));
                     }
                     continue;
                 }
@@ -3048,12 +3423,9 @@ fn claims(
                 Some(d) => w.revert = Some((d.head, d.len)),
                 None => w.succeeds = matches!(first, First::Success(..)),
             }
-            let o = ask(setup, m, &q, &w, approx, c.quantified);
-            if rank(&o) > rank(&outcome) {
-                outcome = o;
-            }
+            said.push((kind, ask(setup, m, &q, &w, approx, c.quantified)));
         }
-        rows.push((c.label.clone(), outcome));
+        rows.push((c.label.clone(), said));
     }
     // `raises E only when ...`: a revert with `E` has one of `E`'s conditions.
     let mut named: Vec<(String, u64)> = Vec::new();
@@ -3079,17 +3451,16 @@ fn claims(
         if !checked.errors.iter().any(|e| e.name == name) {
             rows.push((
                 label,
-                Outcome::Unknown(
-                    "a forwarded revert, whose data is the other contract's".to_string(),
-                ),
+                unknown("a forwarded revert, whose data is the other contract's"),
             ));
             continue;
         }
         let terms: Vec<T> = when.iter().map(|c| c.term).collect();
         let any = m.a.any(&terms);
         let none = m.a.not(any);
-        let mut outcome = Outcome::Proved;
-        for first in &firsts {
+        let mut said = Vec::new();
+        for (kind, first) in &firsts {
+            let kind = *kind;
             match first {
                 First::Revert(cond, data, approx, _) => {
                     let is = is_error(m, data, sel);
@@ -3104,25 +3475,22 @@ fn claims(
                         w.revert = Some((d.head, d.len));
                     }
                     let quantified = when.iter().any(|c| c.quantified);
-                    let o = ask(setup, m, &q, &w, approx, quantified);
-                    if rank(&o) > rank(&outcome) {
-                        outcome = o;
-                    }
+                    said.push((kind, ask(setup, m, &q, &w, approx, quantified)));
                 }
                 First::Cut(cond, why) => {
                     let mut q = cond.clone();
                     q.push(none);
-                    if !matches!(m.check(&q, &[]), Reply::Unsat) && rank(&outcome) < 1 {
-                        outcome = Outcome::Unknown(why.clone());
+                    if !matches!(m.check(&q, &[]), Reply::Unsat) {
+                        said.push((kind, Said::Is(Outcome::Unknown(why.clone()))));
                     }
                 }
                 First::Success(..) => {}
             }
-            if rank(&outcome) >= 2 {
+            if stopped(&said) {
                 break;
             }
         }
-        rows.push((label, outcome));
+        rows.push((label, said));
     }
     // Reverts in no other case.
     if !subject.partial {
@@ -3133,14 +3501,15 @@ fn claims(
         }
         .to_string();
         if let Some(why) = &revert_claims_blocked {
-            rows.push((label, Outcome::Unknown(why.clone())));
-            return rows;
+            rows.push((label, unknown(why)));
+            return Rows::Each(rows);
         }
         let terms: Vec<T> = conds.iter().map(|c| c.term).collect();
         let any = m.a.any(&terms);
         let none = m.a.not(any);
-        let mut outcome = Outcome::Proved;
-        for first in &firsts {
+        let mut said = Vec::new();
+        for (kind, first) in &firsts {
+            let kind = *kind;
             match first {
                 First::Revert(cond, data, approx, _) => {
                     let mut q = cond.clone();
@@ -3154,26 +3523,23 @@ fn claims(
                         w.revert = Some((d.head, d.len));
                     }
                     let quantified = conds.iter().any(|c| c.quantified);
-                    let o = ask(setup, m, &q, &w, approx, quantified);
-                    if rank(&o) > rank(&outcome) {
-                        outcome = o;
-                    }
+                    said.push((kind, ask(setup, m, &q, &w, approx, quantified)));
                 }
                 First::Cut(cond, why) => {
                     let mut q = cond.clone();
                     q.extend(call.iter().copied());
                     q.push(none);
-                    if !matches!(m.check(&q, &[]), Reply::Unsat) && rank(&outcome) < 1 {
-                        outcome = Outcome::Unknown(why.clone());
+                    if !matches!(m.check(&q, &[]), Reply::Unsat) {
+                        said.push((kind, Said::Is(Outcome::Unknown(why.clone()))));
                     }
                 }
                 First::Success(..) => {}
             }
-            if rank(&outcome) >= 2 {
+            if stopped(&said) {
                 break;
             }
         }
-        rows.push((label, outcome));
+        rows.push((label, said));
     }
     // Each guard's own reverts, before its statements end in this route's code: in no
     // case but the guard's. The guard's rows read them.
@@ -3204,11 +3570,12 @@ fn claims(
             .collect();
         let any = m.a.any(&own);
         let none = m.a.not(any);
-        let mut outcome = match &revert_claims_blocked {
-            Some(why) => Outcome::Unknown(why.clone()),
-            None => Outcome::Proved,
+        let mut said = match &revert_claims_blocked {
+            Some(why) => unknown(why),
+            None => Vec::new(),
         };
-        for first in firsts.iter().filter(|_| revert_claims_blocked.is_none()) {
+        for (kind, first) in firsts.iter().filter(|_| revert_claims_blocked.is_none()) {
+            let kind = *kind;
             match first {
                 First::Revert(cond, data, approx, passed) if !passed.contains(exit) => {
                     let mut q = cond.clone();
@@ -3218,28 +3585,25 @@ fn claims(
                     if let Some(d) = data {
                         w.revert = Some((d.head, d.len));
                     }
-                    let o = ask(setup, m, &q, &w, approx, false);
-                    if rank(&o) > rank(&outcome) {
-                        outcome = o;
-                    }
+                    said.push((kind, ask(setup, m, &q, &w, approx, false)));
                 }
                 First::Cut(cond, why) => {
                     let mut q = cond.clone();
                     q.extend(call.iter().copied());
                     q.push(none);
-                    if !matches!(m.check(&q, &[]), Reply::Unsat) && rank(&outcome) < 1 {
-                        outcome = Outcome::Unknown(why.clone());
+                    if !matches!(m.check(&q, &[]), Reply::Unsat) {
+                        said.push((kind, Said::Is(Outcome::Unknown(why.clone()))));
                     }
                 }
                 _ => {}
             }
-            if rank(&outcome) >= 2 {
+            if stopped(&said) {
                 break;
             }
         }
-        rows.push((format!("{GUARD_ROW}{}", block.label), outcome));
+        rows.push((format!("{GUARD_ROW}{}", block.label), said));
     }
-    rows
+    Rows::Each(rows)
 }
 
 /// A row of a route's claims that its guard reads, which the route's section leaves out.
@@ -3262,5 +3626,66 @@ fn merge(a: Option<Outcome>, b: Outcome) -> Outcome {
         }
         Some(a) if rank(&a) >= rank(&b) => a,
         Some(_) => b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{ProveOptions, Sources};
+    use std::path::Path;
+
+    /// The report's sections and claim rows, without a counterexample's values, which the
+    /// solver picks; and each run's paths, in the order they merge.
+    fn rows(src: &str, spec: &str, always: bool) -> (Vec<String>, Vec<String>) {
+        let sources = Sources::memory([("contract.lithe", src), ("contract.spec.lithe", spec)]);
+        let opts = ProveOptions {
+            jobs: 1,
+            ..ProveOptions::default()
+        };
+        let (specs, built) = crate::bytecode_inputs(&sources, Path::new("contract.lithe"), &opts)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (report, paths) =
+            super::prove_with(&specs, &built, &opts, always).unwrap_or_else(|e| panic!("{e}"));
+        let text = super::super::render(report, None).text;
+        let rows = text
+            .lines()
+            .filter(|l| !l.starts_with("    "))
+            .map(str::to_string)
+            .collect();
+        (rows, paths)
+    }
+
+    /// Forks of a run's machine, at every path they can take, follow each path once
+    /// between them and the run, and come to the claims one machine comes to: proved,
+    /// failed, and unknown through a loop whose invariants fail.
+    #[test]
+    fn forked_runs_follow_each_path_once() {
+        let root =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/verification");
+        let read = |name: &str| std::fs::read_to_string(root.join(name)).expect("example");
+        let mut cases = Vec::new();
+        for name in ["vault", "tickets", "capped_token"] {
+            let src = read(&format!("{name}.lithe"));
+            let spec = read(&format!("{name}.spec.lithe"));
+            cases.push((src, spec));
+        }
+        let (vault, vault_spec) = cases[0].clone();
+        let broken = vault.replace("  storage.total += Evm.value();\n", "");
+        assert_ne!(broken, vault);
+        cases.push((broken, vault_spec));
+        let (tickets, tickets_spec) = cases[1].clone();
+        let broken = tickets.replace("    storage.issued += 1;\n", "");
+        assert_ne!(broken, tickets);
+        cases.push((broken, tickets_spec));
+        for (src, spec) in &cases {
+            let serial = rows(src, spec, false);
+            let forked = rows(src, spec, true);
+            assert!(serial.1.len() > 1, "{}", serial.0.join("\n"));
+            assert_eq!(serial, forked);
+        }
+        let failed = rows(&cases[3].0, &cases[3].1, true).0;
+        assert!(failed.iter().any(|l| l.contains("FAILED")));
+        let looped = rows(&cases[4].0, &cases[4].1, true).0;
+        assert!(looped.iter().any(|l| l.contains("FAILED")));
     }
 }
