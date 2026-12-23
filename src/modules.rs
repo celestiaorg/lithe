@@ -456,7 +456,7 @@ pub(crate) fn load_specs(sources: &Sources, entry: &Path, prog: &mut Program) ->
 }
 
 /// `x.spec.lithe` for `x.lithe`.
-fn spec_path(file: &Path) -> Option<PathBuf> {
+pub(crate) fn spec_path(file: &Path) -> Option<PathBuf> {
     let stem = file.file_name()?.to_str()?.strip_suffix(".lithe")?;
     Some(file.with_file_name(format!("{stem}.spec.lithe")))
 }

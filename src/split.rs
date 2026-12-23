@@ -1436,33 +1436,43 @@ fn cache_path(checked: &Checked, name: &str, opts: &Options) -> Option<PathBuf> 
     cache_entry(&crate::hex(&key))
 }
 
-/// Where the build `key` names is cached: `$LITHE_CACHE_DIR`, else `$XDG_CACHE_HOME/lithe`, else
-/// `~/.cache/lithe`, keyed by the build of the compiler too. An empty `LITHE_CACHE_DIR` turns
-/// the cache off.
-/// simplify: entries are never evicted; delete the directory to reclaim the space.
+/// Where the build `key` names is cached, keyed by the build of the compiler too.
 fn cache_entry(key: &str) -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    let dir = match std::env::var_os("LITHE_CACHE_DIR") {
-        Some(dir) if dir.is_empty() => return None,
-        Some(dir) => PathBuf::from(dir),
+    Some(entry_in(&cache_dir()?, key))
+}
+
+/// The cache: `$LITHE_CACHE_DIR`, else `$XDG_CACHE_HOME/lithe`, else `~/.cache/lithe`. An empty
+/// `LITHE_CACHE_DIR` turns it off.
+/// simplify: entries are never evicted; delete the directory to reclaim the space.
+pub fn cache_dir() -> Option<PathBuf> {
+    match std::env::var_os("LITHE_CACHE_DIR") {
+        Some(dir) if dir.is_empty() => None,
+        Some(dir) => Some(PathBuf::from(dir)),
         None => match std::env::var_os("XDG_CACHE_HOME").filter(|dir| !dir.is_empty()) {
-            Some(dir) => PathBuf::from(dir).join("lithe"),
-            None => PathBuf::from(std::env::var_os("HOME")?).join(".cache/lithe"),
+            Some(dir) => Some(PathBuf::from(dir).join("lithe")),
+            None => Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache/lithe")),
         },
-    };
+    }
+}
+
+/// The entry of `dir` for `key` and this build of the compiler: `LITHE_BUILD_ID` hashes its
+/// sources, the standard library, `Cargo.lock` (which pins the Z3 it links), the toolchain and
+/// the profile.
+pub(crate) fn entry_in(dir: &Path, key: &str) -> PathBuf {
     let key = format!(
         "{}\0{key}\0{}",
         env!("LITHE_BUILD_ID"),
         crate::asm::byte_gas()
     );
-    Some(dir.join(crate::hex(&keccak256(key.as_bytes()))))
+    dir.join(crate::hex(&keccak256(key.as_bytes())))
 }
 
 /// Writes an entry aside and renames it into place, so no reader sees half of one. The cache
 /// only saves time, so a failure to write it is not an error.
-fn store(path: &Path, bytes: &[u8]) {
+pub(crate) fn store(path: &Path, bytes: &[u8]) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let Some(dir) = path.parent() else { return };
     let tmp = path.with_extension(format!(

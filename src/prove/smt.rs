@@ -173,6 +173,9 @@ pub(crate) struct Session {
     /// An interrupt the solver may not have taken, as when it answered on its own as the
     /// interrupt came: it may cancel a later command, so the next question starts anew.
     tainted: bool,
+    /// How many times longer by the clock the solver last took than the time of its own it
+    /// used, as it does among more solvers than the machine has cores: see `ask_script`.
+    slowed: f64,
 }
 
 /// A question's time is the solver's CPU time, which a busy machine does not shorten, as it
@@ -186,6 +189,9 @@ struct Watch {
     /// The solver was interrupted since the last question began.
     interrupted: AtomicBool,
     done: AtomicBool,
+    /// Another solver answered the question first: a search under way is interrupted, and
+    /// one not begun is not asked.
+    stop: AtomicBool,
 }
 
 /// The time of the question the solver is answering.
@@ -197,6 +203,8 @@ struct Clock {
     /// How much longer it may run once interrupted.
     grace: Duration,
     interrupted: bool,
+    /// The solver is searching, which an interrupt cancels, rather than reading.
+    search: bool,
 }
 
 /// How long past its time a question may run before its solver is ended, at most: never
@@ -216,7 +224,8 @@ impl Watch {
             return true;
         };
         let wall = c.began.elapsed();
-        if wall < c.time {
+        let stopped = c.search && self.stop.load(Ordering::SeqCst);
+        if wall < c.time && !stopped {
             return true;
         }
         let used = match (c.cpu, cpu_time(pid)) {
@@ -228,13 +237,66 @@ impl Watch {
             let _ = child.lock().unwrap().kill();
             return false;
         }
-        if used >= c.time && !c.interrupted {
+        // A stopped search is told again until it answers: a first interrupt may come
+        // before the solver reads its `check-sat`, which ignores it.
+        if stopped || used >= c.time && !c.interrupted {
             c.interrupted = true;
             self.interrupted.store(true, Ordering::Relaxed);
             interrupt(pid);
         }
         true
     }
+}
+
+/// Stops a session's search from another thread.
+#[derive(Clone)]
+pub(crate) struct Stopper {
+    pid: u32,
+    watch: Arc<Watch>,
+}
+
+impl Stopper {
+    pub(crate) fn stop(&self) {
+        self.watch.stop.store(true, Ordering::SeqCst);
+        let mut clock = self.watch.clock.lock().unwrap();
+        if let Some(c) = clock.as_mut().filter(|c| c.search) {
+            c.interrupted = true;
+            self.watch.interrupted.store(true, Ordering::Relaxed);
+            interrupt(self.pid);
+        }
+    }
+}
+
+/// Asks each of `asks` on a thread of its own, at once, rather than one after another. Each
+/// ask is of a group; its answer stops the searches of the sessions of the groups `stops`
+/// names, among `stoppers`, which then answer `stopped`. Every answer, in order.
+pub(crate) fn race<'a, R: Send>(
+    stoppers: &[(usize, Stopper)],
+    asks: Vec<(usize, Box<dyn FnOnce() -> R + Send + 'a>)>,
+    stops: impl Fn(usize, &R) -> Vec<usize> + Sync,
+) -> Vec<R> {
+    let answers = std::thread::scope(|s| {
+        let threads: Vec<_> = asks
+            .into_iter()
+            .map(|(group, ask)| {
+                let stops = &stops;
+                s.spawn(move || {
+                    let answer = ask();
+                    for g in stops(group, &answer) {
+                        for (_, stopper) in stoppers.iter().filter(|(h, _)| *h == g) {
+                            stopper.stop();
+                        }
+                    }
+                    answer
+                })
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    for (_, s) in stoppers {
+        s.watch.stop.store(false, Ordering::SeqCst);
+    }
+    answers
 }
 
 /// The CPU time process `pid` has used.
@@ -309,6 +371,16 @@ fn interrupt(pid: u32) {
 #[cfg(not(unix))]
 fn interrupt(_pid: u32) {}
 
+/// A question a session printed, which it can ask on another thread.
+pub(crate) struct Question {
+    out: String,
+    watched: Vec<String>,
+    axioms: Vec<String>,
+    quick: bool,
+    /// An assumption is `false`.
+    unsat: bool,
+}
+
 /// A session's answer.
 pub(crate) enum Reply {
     /// The assumptions can hold together: the value of each watched term.
@@ -353,6 +425,7 @@ impl Session {
             brief: 500,
             broken: false,
             tainted: false,
+            slowed: 1.0,
             log: std::env::var_os("LITHE_PROVE_LOG").and_then(|dir| {
                 static SESSIONS: std::sync::atomic::AtomicUsize =
                     std::sync::atomic::AtomicUsize::new(0);
@@ -390,6 +463,13 @@ impl Session {
         Ok(s)
     }
 
+    /// A new session with the same solver and times, which asks with the arena's facts too.
+    pub(crate) fn twin(&self) -> Result<Session, String> {
+        let mut s = Session::start(&self.solver())?;
+        s.brief = self.brief;
+        Ok(s)
+    }
+
     /// A broken session's solver replaced by a new one, which the printer's definitions
     /// and the facts reach again as questions need them.
     fn restart(&mut self) -> Result<(), String> {
@@ -397,27 +477,41 @@ impl Session {
         fresh.bare = self.bare;
         fresh.brief = self.brief;
         fresh.asked = self.asked;
+        fresh.slowed = self.slowed;
         *self = fresh;
         Ok(())
     }
 
-    /// Gives the solver's next answer `ms` of its time; `None` stops the clock.
-    fn deadline(&self, ms: Option<u64>) {
+    /// Gives the solver's next answer `ms` of its time, searching or reading; `None` stops
+    /// the clock.
+    fn deadline(&self, ms: Option<u64>, search: bool) {
         *self.watch.clock.lock().unwrap() = ms.map(|ms| Clock {
             began: Instant::now(),
             cpu: cpu_time(self.pid),
             time: Duration::from_millis(ms),
             grace: Duration::from_millis(GRACE_MS.min(self.timeout_ms)),
             interrupted: false,
+            search,
         });
+    }
+
+    pub(crate) fn stopper(&self) -> Stopper {
+        Stopper {
+            pid: self.pid,
+            watch: self.watch.clone(),
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.watch.stop.load(Ordering::SeqCst)
     }
 
     /// Sends `text`, and waits for the solver to have read it, so that a question's time
     /// starts with its search.
     fn send_read(&mut self, text: &str) -> Result<(), String> {
-        self.deadline(Some(self.timeout_ms));
+        self.deadline(Some(self.timeout_ms), false);
         let read = self.read(text);
-        self.deadline(None);
+        self.deadline(None, false);
         read
     }
 
@@ -446,12 +540,17 @@ impl Session {
         }
     }
 
-    /// The answer to `check`, given `ms` of the solver's time.
+    /// The answer to `check`, given `ms` of the solver's time: `stopped` when the solver is
+    /// stopped before it is asked.
     fn timed(&mut self, check: &str, ms: u64) -> Result<String, String> {
         self.watch.interrupted.store(false, Ordering::Relaxed);
-        self.deadline(Some(ms));
+        self.deadline(Some(ms), true);
+        if self.stopped() {
+            self.deadline(None, false);
+            return Ok("stopped".to_string());
+        }
         let answer = self.send(check).and_then(|()| self.answer());
-        self.deadline(None);
+        self.deadline(None, false);
         if self.watch.interrupted.load(Ordering::Relaxed)
             && answer.as_deref().is_ok_and(|a| a != "unknown")
         {
@@ -481,40 +580,59 @@ impl Session {
         watch: &[T],
         quick: bool,
     ) -> Reply {
-        // A question the solver reports an error in is asked again of a new one.
-        for _ in 0..2 {
-            if self.broken || self.tainted {
-                if let Err(why) = self.restart() {
-                    return Reply::Unknown(why);
-                }
-            }
-            let reply = self.ask(a, assumptions, watch, quick);
-            if self.watch.fired.load(Ordering::Relaxed) {
-                if std::env::var_os("LITHE_PROVE_DEBUG").is_some() {
-                    eprintln!(
-                        "query {}: the solver was ended past its deadline",
-                        self.asked
-                    );
-                }
-                return Reply::Unknown("the solver ran out of time".to_string());
-            }
-            if !self.broken {
-                return reply;
-            }
-        }
-        Reply::Unknown("the solver reported an error".to_string())
+        let reply = self.once(a, assumptions, watch, quick);
+        self.settle(reply, a, assumptions, watch, quick)
     }
 
-    fn ask(&mut self, a: &Arena, assumptions: &[T], watch: &[T], quick: bool) -> Reply {
-        self.asked += 1;
+    fn once(&mut self, a: &Arena, assumptions: &[T], watch: &[T], quick: bool) -> Reply {
+        match self.prepare(a, assumptions, watch, quick) {
+            Ok(q) => self.run(&q),
+            Err(reply) => reply,
+        }
+    }
+
+    /// `reply`, the answer `run` gave to the question of `check`'s arguments, or when the
+    /// solver reported an error in it, the answer of a new solver.
+    pub(crate) fn settle(
+        &mut self,
+        reply: Reply,
+        a: &Arena,
+        assumptions: &[T],
+        watch: &[T],
+        quick: bool,
+    ) -> Reply {
+        if !self.broken || self.watch.fired.load(Ordering::Relaxed) {
+            return reply;
+        }
+        let reply = self.once(a, assumptions, watch, quick);
+        if self.broken && !self.watch.fired.load(Ordering::Relaxed) {
+            return Reply::Unknown("the solver reported an error".to_string());
+        }
+        reply
+    }
+
+    /// The question whether `assumptions` can all hold, printed for this session's solver,
+    /// which `run` asks: a broken session's solver is replaced first.
+    pub(crate) fn prepare(
+        &mut self,
+        a: &Arena,
+        assumptions: &[T],
+        watch: &[T],
+        quick: bool,
+    ) -> Result<Question, Reply> {
+        if self.broken || self.tainted {
+            self.restart().map_err(Reply::Unknown)?;
+        }
         let mut out = String::new();
         self.sync(a, &mut out);
         if assumptions.iter().any(|t| a.cbool(*t) == Some(false)) {
-            // What the printer defined must still reach the solver.
-            return match self.send(&out) {
-                Ok(()) => Reply::Unsat,
-                Err(why) => Reply::Unknown(why),
-            };
+            return Ok(Question {
+                out,
+                watched: Vec::new(),
+                axioms: Vec::new(),
+                quick,
+                unsat: true,
+            });
         }
         let mut asserts = Vec::new();
         for t in assumptions {
@@ -538,6 +656,47 @@ impl Session {
         for text in asserts {
             out.push_str(&format!("(assert {text})\n"));
         }
+        Ok(Question {
+            out,
+            watched,
+            axioms,
+            quick,
+            unsat: false,
+        })
+    }
+
+    /// The answer to `q`, which this session prepared last.
+    pub(crate) fn run(&mut self, q: &Question) -> Reply {
+        let reply = self.ask(q);
+        if self.watch.fired.load(Ordering::Relaxed) {
+            if std::env::var_os("LITHE_PROVE_DEBUG").is_some() {
+                eprintln!(
+                    "query {}: the solver was ended past its deadline",
+                    self.asked
+                );
+            }
+            return Reply::Unknown("the solver ran out of time".to_string());
+        }
+        reply
+    }
+
+    fn ask(&mut self, q: &Question) -> Reply {
+        self.asked += 1;
+        let Question {
+            out,
+            watched,
+            axioms,
+            quick,
+            unsat,
+        } = q;
+        let quick = *quick;
+        if *unsat {
+            // What the printer defined must still reach the solver.
+            return match self.send(out) {
+                Ok(()) => Reply::Unsat,
+                Err(why) => Reply::Unknown(why),
+            };
+        }
         // First the incremental solver, which reuses its work from question to question,
         // briefly; then, for a claim it does not settle, the one-shot tactics, which
         // simplify the whole question before they search.
@@ -546,7 +705,7 @@ impl Session {
         } else {
             self.timeout_ms.min(1000)
         };
-        if let Err(why) = self.send_read(&out) {
+        if let Err(why) = self.send_read(out) {
             return Reply::Unknown(why);
         }
         let began = std::time::Instant::now();
@@ -554,7 +713,10 @@ impl Session {
             Ok(answer) => answer,
             Err(why) => return Reply::Unknown(why),
         };
-        if !quick && (answer == "unknown" || answer == "sat" && !axioms.is_empty()) {
+        if !quick
+            && !self.stopped()
+            && (answer == "unknown" || answer == "sat" && !axioms.is_empty())
+        {
             if let Err(why) = self.send_read(&axioms.concat()) {
                 return Reply::Unknown(why);
             }
@@ -566,7 +728,7 @@ impl Session {
         let result = match answer.as_str() {
             "unsat" => Reply::Unsat,
             "sat" => {
-                let mut values = vec![None; watch.len()];
+                let mut values = vec![None; watched.len()];
                 if !watched.is_empty() {
                     let ask: String = watched
                         .iter()
@@ -584,6 +746,7 @@ impl Session {
                 Reply::Sat(values)
             }
             "timeout" => Reply::Unknown("the solver ran out of time".to_string()),
+            "stopped" => Reply::Unknown("another solver answered first".to_string()),
             "unknown" => {
                 let _ = self.send("(get-info :reason-unknown)\n");
                 let why = self.balanced().unwrap_or_default();
@@ -630,17 +793,40 @@ impl Session {
             return String::new();
         }
         let brief = self.timeout_ms.min(ms);
-        // The solver's own clock stops it from inside its search, where an interrupt can be
-        // taken late, past an answer, and cost the session.
-        let mut out = format!("{top}(set-option :timeout {brief})\n(push 1)\n");
+        let mut out = format!("{top}(push 1)\n");
         for a in asserts {
             out.push_str(&format!("(assert {a})\n"));
         }
-        if self.send_read(&out).is_err() || self.broken {
-            return String::new();
-        }
         let began = std::time::Instant::now();
-        let answer = self.timed("(check-sat)\n", brief).unwrap_or_default();
+        let mut answer = String::new();
+        // The solver's own clock stops it from inside its search, where an interrupt can be
+        // taken late, past an answer, and cost the session. That clock is the wall's, and a
+        // solver sharing its core with others gets less than its time by it: the clock is
+        // set by how slowed the solver last was, and a search it stops well short of its
+        // time is asked once more, slowed as that one was.
+        for again in [true, false] {
+            let own = (brief as f64 * self.slowed) as u64;
+            out.push_str(&format!("(set-option :timeout {own})\n"));
+            if self.send_read(&out).is_err() || self.broken {
+                return String::new();
+            }
+            out.clear();
+            let (asked, cpu) = (Instant::now(), cpu_time(self.pid));
+            answer = self.timed("(check-sat)\n", brief).unwrap_or_default();
+            let (wall, used) = (asked.elapsed(), cpu.zip(cpu_time(self.pid)));
+            let Some(used) = used.map(|(was, now)| now.saturating_sub(was)) else {
+                break;
+            };
+            let by_the_clock = answer == "unknown" && wall >= Duration::from_millis(own);
+            if !by_the_clock || self.tainted || self.stopped() {
+                break;
+            }
+            self.slowed =
+                (wall.as_secs_f64() / used.as_secs_f64().max(0.001)).clamp(1.0, f64::from(SLACK));
+            if !again || used >= Duration::from_millis(brief * 3 / 4) {
+                break;
+            }
+        }
         if let Some(log) = &mut self.log {
             let _ = writeln!(
                 log,
@@ -915,6 +1101,52 @@ mod tests {
         let mut cancelled = solver("cancelled", "echo '(error \"push canceled\")'");
         assert_eq!(cancelled.ask_script("", &["true".to_string()], 300), "");
         assert!(!cancelled.sound());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first answer of a race stops the searches still running, which end cleanly: the
+    /// stopped session can answer more.
+    #[test]
+    fn the_first_answer_stops_the_rest() {
+        let dir = std::env::temp_dir().join(format!("lithe-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let solver = |name: &str, check: &str| {
+            let script = format!(
+                "#!/bin/sh\ntrap : INT\nwhile read -r line; do case \"$line\" in\n*echo*) echo read ;;\n*reason-unknown*) echo '(:reason-unknown \"canceled\")' ;;\n'(check-sat)') {check} ;;\nesac; done\n"
+            );
+            fake_solver(dir.join(name), &script)
+        };
+        let mut slow = solver(
+            "slow",
+            "sleep 30 & p=$!; if wait $p; then echo sat; else kill $p; echo unknown; fi",
+        );
+        let mut fast = solver("fast", "echo unsat");
+        let mut a = Arena::new();
+        let x = a.var("x", super::super::bv::Sort::Bool);
+        let (qs, qf) = (
+            slow.prepare(&a, &[x], &[], true).ok().unwrap(),
+            fast.prepare(&a, &[x], &[], true).ok().unwrap(),
+        );
+        let stoppers = [(0, slow.stopper()), (0, fast.stopper())];
+        let began = Instant::now();
+        let answers = race(
+            &stoppers,
+            vec![
+                (
+                    0,
+                    Box::new(|| slow.run(&qs)) as Box<dyn FnOnce() -> Reply + Send>,
+                ),
+                (0, Box::new(|| fast.run(&qf))),
+            ],
+            |_, r| match r {
+                Reply::Unknown(_) => Vec::new(),
+                _ => vec![0],
+            },
+        );
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(matches!(answers[0], Reply::Unknown(_)));
+        assert!(matches!(answers[1], Reply::Unsat));
+        assert!(slow.sound());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
